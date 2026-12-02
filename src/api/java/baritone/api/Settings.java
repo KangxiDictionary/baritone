@@ -215,7 +215,7 @@ public final class Settings {
      * <p>
      * Actually pretty safe, much safer than diagonal descend tbh
      */
-    public final Setting<Boolean> allowDiagonalAscend = new Setting<>(false);
+    public final Setting<Boolean> allowDiagonalAscend = new Setting<>(true);
 
     /**
      * Allow mining the block directly beneath its feet
@@ -388,7 +388,7 @@ public final class Settings {
      * <p>
      * The sprint jump speed boost applies before we hit the ceiling, making this faster than just sprinting.
      */
-    public final Setting<Boolean> headHitters = new Setting<>(false);
+    public final Setting<Boolean> headHitters = new Setting<>(true);
 
     /**
      * Also sprint jump under low ceilings on flat diagonal movements when {@link #headHitters} is enabled.
@@ -400,7 +400,7 @@ public final class Settings {
      * Sprint jump along straight stretches of path, up single block steps and down small hills. Every jump is simulated
      * first and only happens if it lands back on the path without fall damage.
      */
-    public final Setting<Boolean> sprintJumping = new Setting<>(false);
+    public final Setting<Boolean> sprintJumping = new Setting<>(true);
 
     /**
      * Also sprint jump along flat diagonal stretches of path when {@link #sprintJumping} is enabled.
@@ -847,7 +847,7 @@ public final class Settings {
      * Water traversal is also costed at swim speed when this is on, unless depth strider makes walking the
      * bottom the faster option.
      */
-    public final Setting<Boolean> allowSwimming = new Setting<>(false);
+    public final Setting<Boolean> allowSwimming = new Setting<>(true);
 
     /**
      * When GetToBlockProcess or MineProcess fails to calculate a path, instead of just giving up, mark the closest instance
