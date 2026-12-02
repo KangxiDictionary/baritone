@@ -19,6 +19,7 @@ package baritone.process;
 
 import baritone.Baritone;
 import baritone.api.BaritoneAPI;
+import baritone.behavior.PathingBehavior;
 import baritone.api.pathing.goals.*;
 import baritone.api.process.IMineProcess;
 import baritone.api.process.PathingCommand;
@@ -74,6 +75,14 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private BlockPos breakingOre;
     private long collectQuietUntil;
     private long collectDeadline;
+
+    /**
+     * Blocks of the vein (connected target blocks) that are still there. The drops of a vein are
+     * collected once this is empty, not after every single block: a tree or an ore vein is one
+     * round, and stopping between its blocks only wastes time.
+     */
+    private final Set<BlockPos> veinRemaining = new HashSet<>();
+    private boolean veinActive;
 
     public MineProcess(Baritone baritone) {
         super(baritone);
@@ -210,15 +219,95 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         return ret;
     }
 
+    /**
+     * A block of the target type just disappeared. Track the rest of the connected vein; when the
+     * last block of it is gone, stop and collect the drops.
+     */
+    private void onTargetBroken(BlockPos broken, long now) {
+        if (!veinActive || !veinRemaining.contains(broken)) {
+            // a new round: the vein is whatever is still connected to where this block was
+            veinRemaining.clear();
+            veinRemaining.addAll(veinAround(broken));
+            veinActive = true;
+        } else {
+            veinRemaining.remove(broken);
+        }
+        if (veinRemaining.isEmpty()) {
+            veinActive = false;
+            beginCollect(now);
+        }
+    }
+
+    /**
+     * Flood fill the connected target blocks around a position that just became air. Twenty-six
+     * neighbours, like VeinMiner's default, so diagonally touching logs count as one vein.
+     */
+    private Set<BlockPos> veinAround(BlockPos origin) {
+        Set<BlockPos> found = new HashSet<>();
+        Set<BlockPos> seen = new HashSet<>();
+        ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dy = -1; dy <= 1; dy++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    if (dx != 0 || dy != 0 || dz != 0) {
+                        queue.add(origin.offset(dx, dy, dz));
+                    }
+                }
+            }
+        }
+        while (!queue.isEmpty() && found.size() < 256) {
+            BlockPos pos = queue.poll();
+            if (!seen.add(pos)) {
+                continue;
+            }
+            if (Math.abs(pos.getX() - origin.getX()) > 24
+                    || Math.abs(pos.getY() - origin.getY()) > 24
+                    || Math.abs(pos.getZ() - origin.getZ()) > 24) {
+                continue;
+            }
+            BlockState state = baritone.bsi.get0(pos);
+            if (state.isAir() || !filter.has(state)) {
+                continue;
+            }
+            found.add(pos);
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    for (int dz = -1; dz <= 1; dz++) {
+                        if (dx != 0 || dy != 0 || dz != 0) {
+                            queue.add(pos.offset(dx, dy, dz));
+                        }
+                    }
+                }
+            }
+        }
+        return found;
+    }
+
+    /**
+     * The vein is finished: stop the current path outright (a safe pause can wait for a movement
+     * that is busy breaking and keep digging through blocks that were not targets) and pause long
+     * enough for the drops to appear and settle.
+     */
+    private void beginCollect(long now) {
+        if (collectDeadline > now) {
+            return;
+        }
+        collectQuietUntil = now + COLLECT_DELAY_MS;
+        collectDeadline = now + Math.max(4000L, COLLECT_DELAY_MS * 8);
+        ((PathingBehavior) baritone.getPathingBehavior()).secretInternalSegmentCancel();
+        baritone.getInputOverrideHandler().clearAllKeys();
+        baritone.getInputOverrideHandler().getBlockBreakHelper().stopBreakingBlock();
+    }
+
     private void updateLoucaSystem() {
         Map<BlockPos, Long> copy = new HashMap<>(anticipatedDrops);
         long now = System.currentTimeMillis();
         // check the block watched last tick first: the crosshair may already be on the next ore
         // of the vein, and the one that just broke still needs to be noticed
         if (breakingOre != null && baritone.bsi.get0(breakingOre).isAir()) {
-            collectQuietUntil = now + COLLECT_DELAY_MS;
-            collectDeadline = now + Math.max(4000L, COLLECT_DELAY_MS * 8);
+            BlockPos broken = breakingOre;
             breakingOre = null;
+            onTargetBroken(broken, now);
         }
         BlockPos selected = ctx.getSelectedBlock().orElse(null);
         if (selected != null && knownOreLocations.contains(selected)
@@ -227,6 +316,15 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             copy.put(selected, now + Baritone.settings().mineDropLoiterDurationMSThanksLouca.value);
         } else if (breakingOre != null && !baritone.bsi.get0(breakingOre).isAir()) {
             breakingOre = null; // looked away before breaking it
+        }
+        if (veinActive) {
+            // blocks of the vein can also be broken by the path executor while the crosshair is
+            // elsewhere; a vein is finished when nothing of it is left standing
+            veinRemaining.removeIf(pos -> baritone.bsi.get0(pos).isAir());
+            if (veinRemaining.isEmpty()) {
+                veinActive = false;
+                beginCollect(now);
+            }
         }
         // elaborate dance to avoid concurrentmodificationexcepption since rescan thread reads this
         // don't want to slow everything down with a gross lock do we now
@@ -593,6 +691,8 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         this.breakingOre = null;
         this.collectQuietUntil = 0;
         this.collectDeadline = 0;
+        this.veinRemaining.clear();
+        this.veinActive = false;
         this.knownOreLocations = new ArrayList<>();
         this.blacklist = new ArrayList<>();
         this.branchPoint = null;
