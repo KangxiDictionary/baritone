@@ -380,6 +380,34 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     }
 
     /**
+     * A target block was just broken. The normal world scan can miss neighbours (its result
+     * limit or its early stop), and those are exactly the blocks of the vein that end up left
+     * behind. Re-check the small cube around the broken block and remember anything the scan
+     * skipped; the regular prune is what rejects blocks that are not actually mineable.
+     */
+    private void rescanAround(BlockPos broken) {
+        int radius = Baritone.settings().mineLocalRescanRadius.value;
+        if (radius <= 0 || filter == null) {
+            return;
+        }
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dy = -radius; dy <= radius; dy++) {
+                for (int dz = -radius; dz <= radius; dz++) {
+                    BlockPos pos = broken.offset(dx, dy, dz);
+                    if (knownOreLocations.contains(pos) || blacklist.contains(pos)) {
+                        continue;
+                    }
+                    BlockState state = baritone.bsi.get0(pos);
+                    if (!filter.has(state)) {
+                        continue;
+                    }
+                    knownOreLocations.add(pos);
+                }
+            }
+        }
+    }
+
+    /**
      * The vein is finished: stop the current path outright (a safe pause can wait for a movement
      * that is busy breaking and keep digging through blocks that were not targets) and pause long
      * enough for the drops to appear and settle.
@@ -408,6 +436,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             BlockPos broken = breakingOre;
             breakingOre = null;
             onTargetBroken(broken, now);
+            rescanAround(broken);
         }
         BlockPos selected = ctx.getSelectedBlock().orElse(null);
         if (selected != null && knownOreLocations.contains(selected)
@@ -426,6 +455,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                 if (baritone.bsi.get0(pos).isAir()) {
                     left.remove();
                     roundMined.add(pos);
+                    rescanAround(pos);
                 }
             }
             if (veinRemaining.isEmpty()) {

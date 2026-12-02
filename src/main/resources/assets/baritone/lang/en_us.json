@@ -140,6 +140,7 @@
   "baritone.setting.maxPathHistoryLength.description": "If we are more than 300 movements into the current path,\ndiscard the oldest segments, as they are no longer useful.",
   "baritone.setting.pathHistoryCutoffAmount.description": "If the current path is too long, cut off this many\nmovements from the beginning.",
   "baritone.setting.mineGoalUpdateInterval.description": "Rescan for the goal once every 5 ticks. Set to 0 to\ndisable.",
+  "baritone.setting.mineLocalRescanRadius.description": "After breaking a target block, rescan this many blocks\naround it for targets the normal world scan may have\nmissed.",
   "baritone.setting.maxCachedWorldScanCount.description": "After finding this many instances of the target block in\nthe cache, it will stop expanding outward the chunk\nsearch.",
   "baritone.setting.mineMaxOreLocationsCount.description": "Mine will not scan for or remember more than this many\ntarget locations. Note that the number of locations\nretrieved from cache is additionaly...",
   "baritone.setting.minYLevelWhileMining.description": "Sets the minimum y level whilst mining - set to 0 to turn\noff. if world has negative y values, subtract the min\nworld height to get the value to put...",

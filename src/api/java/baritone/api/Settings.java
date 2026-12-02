@@ -959,6 +959,14 @@ public final class Settings {
     public final Setting<Integer> mineGoalUpdateInterval = new Setting<>(5);
 
     /**
+     * After breaking a target block, rescan this many blocks around it for targets the normal
+     * world scan may have missed. 1 means the 3x3x3 cube around the broken block.
+     * <p>
+     * Set to 0 to disable.
+     */
+    public final Setting<Integer> mineLocalRescanRadius = new Setting<>(1);
+
+    /**
      * After finding this many instances of the target block in the cache, it will stop expanding outward the chunk search.
      */
     public final Setting<Integer> maxCachedWorldScanCount = new Setting<>(10);
