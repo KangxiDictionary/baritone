@@ -63,6 +63,18 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private int desiredQuantity;
     private int tickCount;
 
+    /**
+     * How long to stop after breaking a block so the drop can appear and settle. Without this the
+     * process immediately heads for the next ore, and the drop it just made is only picked up
+     * later, when the composite goal happens to walk back past it.
+     */
+    private static final long COLLECT_DELAY_MS = 500L;
+
+    /** The ore the crosshair was on last tick, watched to notice when it actually breaks. */
+    private BlockPos breakingOre;
+    private long collectQuietUntil;
+    private long collectDeadline;
+
     public MineProcess(Baritone baritone) {
         super(baritone);
     }
@@ -85,7 +97,11 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             }
         }
         if (calcFailed) {
-            if (!knownOreLocations.isEmpty() && Baritone.settings().blacklistClosestOnFailure.value) {
+            if (System.currentTimeMillis() <= collectDeadline) {
+                // the goal that failed was a drop, not an ore; give up on the drop and keep mining
+                collectDeadline = 0;
+                collectQuietUntil = 0;
+            } else if (!knownOreLocations.isEmpty() && Baritone.settings().blacklistClosestOnFailure.value) {
                 logDirect("Unable to find any path to " + filter + ", blacklisting presumably unreachable closest instance...");
                 if (Baritone.settings().notificationOnMineFail.value) {
                     logNotification("Unable to find any path to " + filter + ", blacklisting presumably unreachable closest instance...", true);
@@ -103,6 +119,10 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
 
         updateLoucaSystem();
+        PathingCommand collect = collectDrops();
+        if (collect != null) {
+            return collect;
+        }
         int mineGoalUpdateInterval = Baritone.settings().mineGoalUpdateInterval.value;
         List<BlockPos> curr = new ArrayList<>(knownOreLocations);
         // rescan does nothing in legit mode, so don't copy the chunk provider and spin up a thread for it to do nothing
@@ -148,13 +168,66 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     }
 
 
+    /**
+     * Stops for a moment after a block breaks, then walks over to the drops it made before the
+     * next ore is considered. Drops already within reach are simply picked up by the pause.
+     *
+     * @return a command to pause or collect, or null to carry on mining
+     */
+    private PathingCommand collectDrops() {
+        if (!Baritone.settings().mineScanDroppedItems.value || filter == null) {
+            return null;
+        }
+        long now = System.currentTimeMillis();
+        if (now < collectQuietUntil) {
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        }
+        if (now > collectDeadline) {
+            return null;
+        }
+        List<BlockPos> drops = realDropsNearby();
+        if (drops.isEmpty()) {
+            collectDeadline = 0;
+            return null;
+        }
+        Goal[] goals = drops.stream()
+                .map(pos -> (Goal) new GoalNear(pos, 1))
+                .toArray(Goal[]::new);
+        return new PathingCommand(new GoalComposite(goals), PathingCommandType.REVALIDATE_GOAL_AND_PATH);
+    }
+
+    private List<BlockPos> realDropsNearby() {
+        List<BlockPos> ret = new ArrayList<>();
+        double max = 8 * 8;
+        for (Entity entity : ((ClientLevel) ctx.world()).entitiesForRendering()) {
+            if (entity instanceof ItemEntity item && filter.has(item.getItem())) {
+                BlockPos pos = entity.blockPosition();
+                if (pos.distSqr(ctx.playerFeet()) <= max) {
+                    ret.add(pos);
+                }
+            }
+        }
+        return ret;
+    }
+
     private void updateLoucaSystem() {
         Map<BlockPos, Long> copy = new HashMap<>(anticipatedDrops);
-        ctx.getSelectedBlock().ifPresent(pos -> {
-            if (knownOreLocations.contains(pos)) {
-                copy.put(pos, System.currentTimeMillis() + Baritone.settings().mineDropLoiterDurationMSThanksLouca.value);
-            }
-        });
+        long now = System.currentTimeMillis();
+        // check the block watched last tick first: the crosshair may already be on the next ore
+        // of the vein, and the one that just broke still needs to be noticed
+        if (breakingOre != null && baritone.bsi.get0(breakingOre).isAir()) {
+            collectQuietUntil = now + COLLECT_DELAY_MS;
+            collectDeadline = now + Math.max(4000L, COLLECT_DELAY_MS * 8);
+            breakingOre = null;
+        }
+        BlockPos selected = ctx.getSelectedBlock().orElse(null);
+        if (selected != null && knownOreLocations.contains(selected)
+                && !baritone.bsi.get0(selected).isAir()) {
+            breakingOre = selected;
+            copy.put(selected, now + Baritone.settings().mineDropLoiterDurationMSThanksLouca.value);
+        } else if (breakingOre != null && !baritone.bsi.get0(breakingOre).isAir()) {
+            breakingOre = null; // looked away before breaking it
+        }
         // elaborate dance to avoid concurrentmodificationexcepption since rescan thread reads this
         // don't want to slow everything down with a gross lock do we now
         for (BlockPos pos : anticipatedDrops.keySet()) {
@@ -517,6 +590,9 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             this.filter = null;
         }
         this.desiredQuantity = quantity;
+        this.breakingOre = null;
+        this.collectQuietUntil = 0;
+        this.collectDeadline = 0;
         this.knownOreLocations = new ArrayList<>();
         this.blacklist = new ArrayList<>();
         this.branchPoint = null;
