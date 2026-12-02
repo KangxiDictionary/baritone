@@ -247,6 +247,13 @@ public abstract class Movement implements IMovement, MovementHelper {
             // stand up instead: eye out bobbing at the surface, full speed on the bottom of the shallows
             return false;
         }
+        if (currentState.getTarget().hasToForceRotations()) {
+            // the movement is aiming at a specific block (breaking, placing, opening a door). holding
+            // sprint to keep the swim state alive also pushes the player forward, and holdWaterline owns
+            // the pitch, so that aim is overwritten every tick and the interaction never lines up.
+            // stand up and let the movement use its own aim; open-water swimming is unaffected
+            return false;
+        }
         if (!ctx.player().onGround()) {
             // floating: holdWaterline keeps the eye out, so air is never a problem out here
             return true;
