@@ -286,8 +286,13 @@ public class MovementTraverse extends Movement {
             return state;
         } else {
             wasTheBridgeBlockAlwaysThere = false;
-            Block standingOn = BlockStateInterface.get(ctx, feet.below()).getBlock();
-            if (standingOn.equals(Blocks.SOUL_SAND) || standingOn instanceof SlabBlock) { // see issue #118
+            BlockState standingOnState = BlockStateInterface.get(ctx, feet.below());
+            Block standingOn = standingOnState.getBlock();
+            // only a bottom slab has its walking surface half a block below where the player
+            // feet are reported; a top slab or a double slab is a normal floor and placing from
+            // it must not go through the soul sand back-away hack (it made bridging start by
+            // walking backwards, which is the "weird" double slab placement)
+            if (standingOn.equals(Blocks.SOUL_SAND) || MovementHelper.isBottomSlab(standingOnState)) { // see issue #118
                 double dist = Math.max(Math.abs(dest.getX() + 0.5 - ctx.player().position().x), Math.abs(dest.getZ() + 0.5 - ctx.player().position().z));
                 if (dist < 0.85) { // 0.5 + 0.3 + epsilon
                     MovementHelper.moveTowards(ctx, state, dest);
