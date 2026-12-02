@@ -36,9 +36,18 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.HoverEvent;
 import net.minecraft.network.chat.MutableComponent;
 
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -47,8 +56,40 @@ import static baritone.api.utils.SettingsUtil.*;
 
 public class SetCommand extends Command {
 
+    /** English fallback for the hover descriptions, so a non-English client still shows something. */
+    private static Map<String, String> englishSettingDescriptions;
+
     public SetCommand(IBaritone baritone) {
         super(baritone, "set", "setting", "settings");
+    }
+
+    private static String settingDescription(String name) {
+        String key = "baritone.setting." + name + ".description";
+        String translated = Component.translatable(key).getString();
+        if (!translated.equals(key)) {
+            return translated;
+        }
+        if (englishSettingDescriptions == null) {
+            englishSettingDescriptions = loadEnglishSettingDescriptions();
+        }
+        return englishSettingDescriptions.getOrDefault(key, "");
+    }
+
+    private static Map<String, String> loadEnglishSettingDescriptions() {
+        try (InputStream in = SetCommand.class.getResourceAsStream("/assets/baritone/lang/en_us.json")) {
+            if (in == null) {
+                return Collections.emptyMap();
+            }
+            JsonObject json = JsonParser.parseString(
+                    new String(in.readAllBytes(), StandardCharsets.UTF_8)).getAsJsonObject();
+            Map<String, String> descriptions = new HashMap<>();
+            for (Map.Entry<String, JsonElement> entry : json.entrySet()) {
+                descriptions.put(entry.getKey(), entry.getValue().getAsString());
+            }
+            return descriptions;
+        } catch (Exception ignored) {
+            return Collections.emptyMap();
+        }
     }
 
     @Override
@@ -100,6 +141,12 @@ public class SetCommand extends Command {
                         MutableComponent hoverComponent = Component.literal("");
                         hoverComponent.setStyle(hoverComponent.getStyle().withColor(ChatFormatting.GRAY));
                         hoverComponent.append(setting.getName());
+                        String description = settingDescription(setting.getName());
+                        if (!description.isEmpty()) {
+                            hoverComponent.append("\n");
+                            hoverComponent.append(Component.literal(description)
+                                    .withStyle(ChatFormatting.GRAY));
+                        }
                         hoverComponent.append(String.format("\nType: %s", settingTypeToString(setting)));
                         hoverComponent.append(String.format("\n\nValue:\n%s", settingValueToString(setting)));
                         hoverComponent.append(String.format("\n\nDefault Value:\n%s", settingDefaultToString(setting)));
