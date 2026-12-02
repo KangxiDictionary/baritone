@@ -89,6 +89,9 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private final Set<BlockPos> veinRemaining = new HashSet<>();
     private boolean veinActive;
 
+    /** The blocks of the current vein that have already been broken, i.e. the source of this round's drops. */
+    private final Set<BlockPos> roundMined = new HashSet<>();
+
     /** True while the goal last handed to pathing is a drop, not an ore. */
     private boolean collectingDrops;
 
@@ -227,6 +230,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (drops.isEmpty()) {
             collectingDrops = false;
             collectDeadline = 0;
+            roundMined.clear();
             return null;
         }
         // the drop's own block, not an area around it: a goal that accepts an adjacent block can
@@ -247,11 +251,16 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         double max = 8 * 8;
         for (Entity entity : ((ClientLevel) ctx.world()).entitiesForRendering()) {
             if (entity instanceof ItemEntity item && filter.has(item.getItem())
+                    && fromThisRound(item.blockPosition())
                     && item.blockPosition().distSqr(ctx.playerFeet()) <= max) {
                 current.put(item.getId(), item.position());
             }
         }
-        if (current.isEmpty() && !anticipatedDrops.isEmpty()) {
+        boolean anticipated = anticipatedDrops.keySet().stream().anyMatch(this::fromThisRound);
+        if (current.isEmpty() && ! anticipated) {
+            return true; // nothing from this round is left, no reason to keep waiting
+        }
+        if (current.isEmpty() && System.currentTimeMillis() < collectQuietUntil + 400L) {
             // the block was just broken but the item entity has not been sent yet
             lastDropPositions.clear();
             dropStableTicks = 0;
@@ -273,13 +282,29 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         return dropStableTicks >= STABLE_TICKS;
     }
 
+    /**
+     * Only the drops made by the blocks of this round (the vein that was just finished), not every
+     * matching item that happens to be near the player. Drops from earlier rounds are not a reason
+     * to wait before starting the next one.
+     */
+    private boolean fromThisRound(BlockPos pos) {
+        for (BlockPos mined : roundMined) {
+            if (Math.abs(pos.getX() - mined.getX()) <= 3
+                    && Math.abs(pos.getY() - mined.getY()) <= 3
+                    && Math.abs(pos.getZ() - mined.getZ()) <= 3) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private List<BlockPos> realDropsNearby() {
         List<BlockPos> ret = new ArrayList<>();
         double max = 8 * 8;
         for (Entity entity : ((ClientLevel) ctx.world()).entitiesForRendering()) {
             if (entity instanceof ItemEntity item && filter.has(item.getItem())) {
                 BlockPos pos = entity.blockPosition();
-                if (pos.distSqr(ctx.playerFeet()) <= max) {
+                if (fromThisRound(pos) && pos.distSqr(ctx.playerFeet()) <= max) {
                     ret.add(pos);
                 }
             }
@@ -295,10 +320,13 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (!veinActive || !veinRemaining.contains(broken)) {
             // a new round: the vein is whatever is still connected to where this block was
             veinRemaining.clear();
+            roundMined.clear();
+            roundMined.add(broken);
             veinRemaining.addAll(veinAround(broken));
             veinActive = true;
         } else {
             veinRemaining.remove(broken);
+            roundMined.add(broken);
         }
         if (veinRemaining.isEmpty()) {
             veinActive = false;
@@ -392,7 +420,14 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (veinActive) {
             // blocks of the vein can also be broken by the path executor while the crosshair is
             // elsewhere; a vein is finished when nothing of it is left standing
-            veinRemaining.removeIf(pos -> baritone.bsi.get0(pos).isAir());
+            Iterator<BlockPos> left = veinRemaining.iterator();
+            while (left.hasNext()) {
+                BlockPos pos = left.next();
+                if (baritone.bsi.get0(pos).isAir()) {
+                    left.remove();
+                    roundMined.add(pos);
+                }
+            }
             if (veinRemaining.isEmpty()) {
                 veinActive = false;
                 beginCollect(now);
@@ -770,6 +805,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         this.lastDropPositions.clear();
         this.dropStableTicks = 0;
         this.settleDeadline = 0;
+        this.roundMined.clear();
         this.knownOreLocations = new ArrayList<>();
         this.blacklist = new ArrayList<>();
         this.branchPoint = null;
