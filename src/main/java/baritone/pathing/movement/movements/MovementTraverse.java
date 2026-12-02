@@ -241,10 +241,17 @@ public class MovementTraverse extends Movement {
 
         boolean isTheBridgeBlockThere = MovementHelper.canWalkOn(ctx, positionToPlace) || ladder || MovementHelper.canUseFrostWalker(ctx, positionToPlace);
         BlockPos feet = ctx.playerFeet();
-        if (feet.getY() != dest.getY() && !ladder) {
+        int yOff = feet.getY() - dest.getY();
+        if (yOff != 0 && !ladder) {
             logDebug("Wrong Y coordinate");
-            if (feet.getY() < dest.getY()) {
-                System.out.println("In movement traverse");
+            if (Math.abs(yOff) > 1) {
+                return state; // too far off to fix on foot, let the executor cancel and re-plan
+            }
+            // one block of height difference is close enough to walk back onto the path:
+            // jump up onto it from below (vanilla jump, no custom physics), walk off the edge
+            // onto it from above, instead of standing still until the movement times out
+            MovementHelper.moveTowards(ctx, state, dest);
+            if (yOff < 0) {
                 return state.setInput(Input.JUMP, true);
             }
             return state;

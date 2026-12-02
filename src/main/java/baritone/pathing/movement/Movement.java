@@ -112,7 +112,14 @@ public abstract class Movement implements IMovement, MovementHelper {
     }
 
     protected boolean playerInValidPosition() {
-        return getValidPositions().contains(ctx.playerFeet()) || getValidPositions().contains(((PathingBehavior) baritone.getPathingBehavior()).pathStart());
+        BetterBlockPos feet = ctx.playerFeet();
+        Set<BetterBlockPos> valid = getValidPositions();
+        // one block of height error is corrected on foot (see MovementTraverse), so it still
+        // counts as being on this movement instead of failing the whole path
+        return valid.contains(feet)
+                || valid.contains(((PathingBehavior) baritone.getPathingBehavior()).pathStart())
+                || valid.contains(new BetterBlockPos(feet.x, feet.y + 1, feet.z))
+                || valid.contains(new BetterBlockPos(feet.x, feet.y - 1, feet.z));
     }
 
     /**

@@ -192,6 +192,10 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
                         return;
                     }
                     // we aren't calculating
+                    if (!horizontallySettled()) {
+                        logDebug("Waiting for the player to settle before starting the next segment");
+                        return;
+                    }
                     queuePathEvent(PathEvent.CALC_STARTED);
                     findPathInNewThread(expectedSegmentStart, true, context);
                 }
@@ -278,6 +282,10 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
             }
             synchronized (pathCalcLock) {
                 if (inProgress != null) {
+                    return false;
+                }
+                if (!horizontallySettled()) {
+                    logDebug("Waiting for the player to settle before starting a path");
                     return false;
                 }
                 queuePathEvent(PathEvent.CALC_STARTED);
@@ -424,6 +432,24 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
      *
      * @return The starting {@link BlockPos} for a new path
      */
+    /**
+     * True when the player is not in the middle of a jump or sliding through the air. A path
+     * calculated from a mid-air position is stale by the time the calculation finishes: the
+     * start node is not where the player actually is, so the executor cancels and re-plans in
+     * a loop. Waiting for the player to settle first keeps the start honest.
+     */
+    private boolean horizontallySettled() {
+        var player = ctx.player();
+        if (player == null) {
+            return true;
+        }
+        if (player.onGround() || player.isInWater() || player.isInLava() || player.onClimbable()) {
+            return true;
+        }
+        var motion = player.getDeltaMovement();
+        return motion.y <= 0.05D && motion.x * motion.x + motion.z * motion.z < 0.0025D;
+    }
+
     public BetterBlockPos pathStart() { // TODO move to a helper or util class
         BetterBlockPos feet = ctx.playerFeet();
         if (!MovementHelper.canWalkOn(ctx, feet.below())) {
@@ -454,8 +480,11 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
 
             } else {
                 // !onGround
-                // we're in the middle of a jump
-                if (MovementHelper.canWalkOn(ctx, feet.below().below())) {
+                // we're in the middle of a jump. only a fall has a valid start below the player;
+                // while rising, feet.below() would be one block under the real position, and the
+                // createPathfinder "prepend feet" guard (which requires matching Y) cannot fix it
+                if (ctx.player().getDeltaMovement().y <= 0.0D
+                        && MovementHelper.canWalkOn(ctx, feet.below().below())) {
                     //logDebug("Faking path start assuming player is midair and falling");
                     return feet.below();
                 }
