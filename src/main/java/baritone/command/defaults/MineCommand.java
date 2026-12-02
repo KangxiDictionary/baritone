@@ -24,8 +24,11 @@ import baritone.api.command.Command;
 import baritone.api.command.argument.IArgConsumer;
 import baritone.api.command.datatypes.ForBlockOptionalMeta;
 import baritone.api.command.exception.CommandException;
+import baritone.api.command.exception.CommandInvalidTypeException;
 import baritone.api.utils.BlockOptionalMeta;
 import baritone.api.utils.BlockOptionalMetaLookup;
+
+import net.minecraft.core.registries.BuiltInRegistries;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -44,7 +47,12 @@ public class MineCommand extends Command {
         args.requireMin(1);
         List<BlockOptionalMeta> boms = new ArrayList<>();
         while (args.hasAny()) {
-            boms.add(args.getDatatypeFor(ForBlockOptionalMeta.INSTANCE));
+            String selector = args.getString();
+            try {
+                boms.addAll(BlockOptionalMetaLookup.parse(selector));
+            } catch (IllegalArgumentException e) {
+                throw new CommandInvalidTypeException(args.consumed(), "a block or block tag");
+            }
         }
         BaritoneAPI.getProvider().getWorldScanner().repack(ctx);
         logDirect(String.format("Mining %s", boms.toString()));
@@ -55,7 +63,14 @@ public class MineCommand extends Command {
     public Stream<String> tabComplete(String label, IArgConsumer args) throws CommandException {
         args.getAsOrDefault(Integer.class, 0);
         while (args.has(2)) {
-            args.getDatatypeFor(ForBlockOptionalMeta.INSTANCE);
+            args.getString();
+        }
+        if (args.hasAny() && args.peekString().startsWith("#")) {
+            String prefix = args.peekString();
+            return BuiltInRegistries.BLOCK.getTags()
+                    .map(named -> "#" + named.key().location())
+                    .filter(tag -> tag.startsWith(prefix))
+                    .sorted();
         }
         return args.tabCompleteDatatype(ForBlockOptionalMeta.INSTANCE);
     }
@@ -72,6 +87,8 @@ public class MineCommand extends Command {
                 "",
                 "The specified blocks can be ores, or any other block.",
                 "",
+                "Blocks can also be selected by vanilla block tag, for example #minecraft:logs.",
+                "",
                 "Also see the legitMine settings (see #set l legitMine).",
                 "",
                 "Usage:",
@@ -80,6 +97,7 @@ public class MineCommand extends Command {
                 "",
                 "Examples:",
                 "> mine diamond_ore deepslate_diamond_ore - Mines all diamonds it can find.",
+                "> mine #minecraft:logs - Mines every block in the logs tag.",
                 "> mine 64 diamond_ore - Mines diamond ore until you have 5 diamonds."
         );
     }

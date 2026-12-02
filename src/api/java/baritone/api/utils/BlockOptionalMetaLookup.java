@@ -19,6 +19,11 @@ package baritone.api.utils;
 
 import baritone.api.utils.accessor.IItemStack;
 import com.google.common.collect.ImmutableSet;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.tags.TagKey;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
@@ -68,8 +73,28 @@ public class BlockOptionalMetaLookup {
 
     public BlockOptionalMetaLookup(String... blocks) {
         this(Stream.of(blocks)
-                .map(BlockOptionalMeta::new)
+                .flatMap(selector -> parse(selector).stream())
                 .toArray(BlockOptionalMeta[]::new));
+    }
+
+    /**
+     * Parse one selector: a block id with optional properties, or a block tag such as
+     * {@code #minecraft:logs} which expands to every block in that tag.
+     */
+    public static List<BlockOptionalMeta> parse(String selector) {
+        if (!selector.startsWith("#")) {
+            return Collections.singletonList(new BlockOptionalMeta(selector));
+        }
+        Identifier id = Identifier.parse(selector.substring(1));
+        TagKey<Block> tag = TagKey.create(Registries.BLOCK, id);
+        List<BlockOptionalMeta> blocks = new ArrayList<>();
+        for (Holder<Block> holder : BuiltInRegistries.BLOCK.getTagOrEmpty(tag)) {
+            blocks.add(new BlockOptionalMeta(holder.value()));
+        }
+        if (blocks.isEmpty()) {
+            throw new IllegalArgumentException("Unknown or empty block tag: " + selector);
+        }
+        return blocks;
     }
 
     public boolean has(Block block) {
