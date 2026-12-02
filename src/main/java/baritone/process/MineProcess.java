@@ -84,6 +84,16 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private final Set<BlockPos> veinRemaining = new HashSet<>();
     private boolean veinActive;
 
+    /** True while the goal last handed to pathing is a drop, not an ore. */
+    private boolean collectingDrops;
+
+    /**
+     * A calculation that was already running when the vein ended can fail a few ticks later, after
+     * the collection has finished and its own deadline is gone. Ignore failures for a while after
+     * collecting so that stale calculation is never blamed on the closest ore.
+     */
+    private long ignoreCalcFailureUntil;
+
     public MineProcess(Baritone baritone) {
         super(baritone);
     }
@@ -106,8 +116,12 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             }
         }
         if (calcFailed) {
-            if (System.currentTimeMillis() <= collectDeadline) {
-                // the goal that failed was a drop, not an ore; give up on the drop and keep mining
+            if (collectingDrops || System.currentTimeMillis() <= collectDeadline
+                    || System.currentTimeMillis() <= ignoreCalcFailureUntil) {
+                // the goal that failed was a drop (or a leftover calculation that was already
+                // being thrown away for the pause); give up on the drop and keep mining instead
+                // of blacklisting the closest ore, which has nothing to do with it
+                collectingDrops = false;
                 collectDeadline = 0;
                 collectQuietUntil = 0;
             } else if (!knownOreLocations.isEmpty() && Baritone.settings().blacklistClosestOnFailure.value) {
@@ -196,12 +210,14 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
         List<BlockPos> drops = realDropsNearby();
         if (drops.isEmpty()) {
+            collectingDrops = false;
             collectDeadline = 0;
             return null;
         }
         Goal[] goals = drops.stream()
                 .map(pos -> (Goal) new GoalNear(pos, 1))
                 .toArray(Goal[]::new);
+        collectingDrops = true;
         return new PathingCommand(new GoalComposite(goals), PathingCommandType.REVALIDATE_GOAL_AND_PATH);
     }
 
@@ -294,6 +310,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
         collectQuietUntil = now + COLLECT_DELAY_MS;
         collectDeadline = now + Math.max(4000L, COLLECT_DELAY_MS * 8);
+        ignoreCalcFailureUntil = now + 5000L;
         ((PathingBehavior) baritone.getPathingBehavior()).secretInternalSegmentCancel();
         baritone.getInputOverrideHandler().clearAllKeys();
         baritone.getInputOverrideHandler().getBlockBreakHelper().stopBreakingBlock();
@@ -693,6 +710,8 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         this.collectDeadline = 0;
         this.veinRemaining.clear();
         this.veinActive = false;
+        this.collectingDrops = false;
+        this.ignoreCalcFailureUntil = 0;
         this.knownOreLocations = new ArrayList<>();
         this.blacklist = new ArrayList<>();
         this.branchPoint = null;
