@@ -36,6 +36,7 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.AirBlock;
 import net.minecraft.world.level.block.Block;
@@ -64,12 +65,16 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private int desiredQuantity;
     private int tickCount;
 
-    /**
-     * How long to stop after breaking a block so the drop can appear and settle. Without this the
-     * process immediately heads for the next ore, and the drop it just made is only picked up
-     * later, when the composite goal happens to walk back past it.
-     */
-    private static final long COLLECT_DELAY_MS = 500L;
+    /** Minimum time to wait for a drop to appear before checking whether it has settled. */
+    private static final long MIN_SETTLE_MS = 100L;
+    /** Longest to wait for the drops of a vein to stop moving. */
+    private static final long MAX_SETTLE_MS = 2500L;
+    /** A drop counts as settled after this many ticks without moving. */
+    private static final int STABLE_TICKS = 5;
+    /** Ticks of distance a drop may move and still count as settled. */
+    private static final double DROP_STABLE_DISTANCE_SQ = 0.05D * 0.05D;
+    /** How long to spend walking to the drops of a vein. */
+    private static final long COLLECT_WALK_MS = 4000L;
 
     /** The ore the crosshair was on last tick, watched to notice when it actually breaks. */
     private BlockPos breakingOre;
@@ -86,6 +91,11 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
 
     /** True while the goal last handed to pathing is a drop, not an ore. */
     private boolean collectingDrops;
+
+    /** Where each nearby drop was last tick, to tell when the drops have stopped moving. */
+    private final Map<Integer, Vec3> lastDropPositions = new HashMap<>();
+    private int dropStableTicks;
+    private long settleDeadline;
 
     /**
      * A calculation that was already running when the vein ended can fail a few ticks later, after
@@ -205,6 +215,11 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (now < collectQuietUntil) {
             return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
+        if (now < settleDeadline && !dropsSettled()) {
+            // wait for the items to land instead of a fixed delay: a drop that is still falling
+            // cannot be picked up, and a drop that is already still should not be waited for
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+        }
         if (now > collectDeadline) {
             return null;
         }
@@ -214,11 +229,48 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             collectDeadline = 0;
             return null;
         }
+        // the drop's own block, not an area around it: a goal that accepts an adjacent block can
+        // leave the player one block away from an item lying against the far edge of its block
         Goal[] goals = drops.stream()
-                .map(pos -> (Goal) new GoalNear(pos, 1))
+                .map(pos -> (Goal) new GoalBlock(pos.getX(), pos.getY(), pos.getZ()))
                 .toArray(Goal[]::new);
         collectingDrops = true;
         return new PathingCommand(new GoalComposite(goals), PathingCommandType.REVALIDATE_GOAL_AND_PATH);
+    }
+
+    /**
+     * True once every matching drop around the player has stayed in the same place for a few
+     * ticks, or once the settle deadline has passed.
+     */
+    private boolean dropsSettled() {
+        Map<Integer, Vec3> current = new HashMap<>();
+        double max = 8 * 8;
+        for (Entity entity : ((ClientLevel) ctx.world()).entitiesForRendering()) {
+            if (entity instanceof ItemEntity item && filter.has(item.getItem())
+                    && item.blockPosition().distSqr(ctx.playerFeet()) <= max) {
+                current.put(item.getId(), item.position());
+            }
+        }
+        if (current.isEmpty() && !anticipatedDrops.isEmpty()) {
+            // the block was just broken but the item entity has not been sent yet
+            lastDropPositions.clear();
+            dropStableTicks = 0;
+            return false;
+        }
+        boolean same = current.keySet().equals(lastDropPositions.keySet());
+        if (same) {
+            for (Map.Entry<Integer, Vec3> entry : current.entrySet()) {
+                Vec3 last = lastDropPositions.get(entry.getKey());
+                if (last == null || last.distanceToSqr(entry.getValue()) > DROP_STABLE_DISTANCE_SQ) {
+                    same = false;
+                    break;
+                }
+            }
+        }
+        lastDropPositions.clear();
+        lastDropPositions.putAll(current);
+        dropStableTicks = same ? dropStableTicks + 1 : 0;
+        return dropStableTicks >= STABLE_TICKS;
     }
 
     private List<BlockPos> realDropsNearby() {
@@ -308,9 +360,12 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (collectDeadline > now) {
             return;
         }
-        collectQuietUntil = now + COLLECT_DELAY_MS;
-        collectDeadline = now + Math.max(4000L, COLLECT_DELAY_MS * 8);
+        collectQuietUntil = now + MIN_SETTLE_MS;
+        settleDeadline = now + MAX_SETTLE_MS;
+        collectDeadline = now + COLLECT_WALK_MS;
         ignoreCalcFailureUntil = now + 5000L;
+        lastDropPositions.clear();
+        dropStableTicks = 0;
         ((PathingBehavior) baritone.getPathingBehavior()).secretInternalSegmentCancel();
         baritone.getInputOverrideHandler().clearAllKeys();
         baritone.getInputOverrideHandler().getBlockBreakHelper().stopBreakingBlock();
@@ -712,6 +767,9 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         this.veinActive = false;
         this.collectingDrops = false;
         this.ignoreCalcFailureUntil = 0;
+        this.lastDropPositions.clear();
+        this.dropStableTicks = 0;
+        this.settleDeadline = 0;
         this.knownOreLocations = new ArrayList<>();
         this.blacklist = new ArrayList<>();
         this.branchPoint = null;
