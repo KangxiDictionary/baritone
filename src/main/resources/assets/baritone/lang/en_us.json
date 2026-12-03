@@ -141,7 +141,7 @@
   "baritone.setting.pathHistoryCutoffAmount.description": "If the current path is too long, cut off this many\nmovements from the beginning.",
   "baritone.setting.mineGoalUpdateInterval.description": "Rescan for the goal once every 5 ticks. Set to 0 to\ndisable.",
   "baritone.setting.mineLocalRescanRadius.description": "After breaking a target block, rescan this many blocks\naround it for targets the normal world scan may have\nmissed.",
-  "baritone.setting.seed.description": "The world seed used for ore prediction. Set it with #seed\nset (or leave empty in singleplayer to use the integrated\nserver's seed).",
+  "baritone.setting.worldSeed.description": "The world seed used for ore prediction. Set it with #seed\nset (or leave empty in singleplayer to use the integrated\nserver's seed).",
   "baritone.setting.seedOrePrediction.description": "Whether to use seed-based ore prediction as an extra\nsource of mining targets.",
   "baritone.setting.seedOrePredictionMaxLocations.description": "Never keep more than this many predicted ore positions as\nmining targets.",
   "baritone.setting.maxCachedWorldScanCount.description": "After finding this many instances of the target block in\nthe cache, it will stop expanding outward the chunk\nsearch.",

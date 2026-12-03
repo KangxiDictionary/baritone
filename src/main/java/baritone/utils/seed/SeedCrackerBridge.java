@@ -48,7 +48,7 @@ public final class SeedCrackerBridge {
                                 && args != null && args.length == 1 && args[0] instanceof Number) {
                             long seed = ((Number) args[0]).longValue();
                             Minecraft.getInstance().execute(() -> {
-                                BaritoneAPI.getSettings().seed.value = Long.toString(seed);
+                                BaritoneAPI.getSettings().worldSeed.value = Long.toString(seed);
                                 SettingsUtil.save(BaritoneAPI.getSettings());
                             });
                         }

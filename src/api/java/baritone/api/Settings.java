@@ -971,7 +971,7 @@ public final class Settings {
      * The world seed used for ore prediction. Set it with #seed set (or leave empty in singleplayer
      * to use the integrated server's seed).
      */
-    public final Setting<String> seed = new Setting<>("");
+    public final Setting<String> worldSeed = new Setting<>("");
 
     /**
      * Whether to use seed-based ore prediction as an extra source of mining targets.

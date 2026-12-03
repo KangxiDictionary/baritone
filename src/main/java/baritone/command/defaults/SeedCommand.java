@@ -30,7 +30,7 @@ public class SeedCommand extends Command {
      * server's seed in singleplayer. Null when neither is available.
      */
     public static Long currentSeed() {
-        String raw = Baritone.settings().seed.value;
+        String raw = Baritone.settings().worldSeed.value;
         if (raw != null && !raw.isBlank()) {
             return parseSeed(raw);
         }
@@ -63,7 +63,7 @@ public class SeedCommand extends Command {
             args.requireMin(1);
             String raw = args.getString();
             long seed = parseSeed(raw);
-            Baritone.settings().seed.value = raw.trim();
+            Baritone.settings().worldSeed.value = raw.trim();
             SettingsUtil.save(Baritone.settings());
             logDirect("Seed set to " + seed);
             return;
@@ -88,8 +88,11 @@ public class SeedCommand extends Command {
         if (!args.hasAny()) {
             return Stream.empty();
         }
-        String arg = args.peekString();
         if (args.hasExactlyOne()) {
+            String arg = args.getString();
+            if (arg.equalsIgnoreCase("set") || (arg.equalsIgnoreCase("get") && SeedCrackerBridge.available())) {
+                return Stream.empty();
+            }
             return new TabCompleteHelper()
                     .append("set")
                     .append(SeedCrackerBridge.available() ? new String[]{"get"} : new String[0])
