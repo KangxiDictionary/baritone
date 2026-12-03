@@ -19,6 +19,7 @@ package baritone.api;
 
 import baritone.api.utils.Helper;
 import baritone.api.utils.NotificationHelper;
+import baritone.api.utils.SeedOrePrediction;
 import baritone.api.utils.SettingsUtil;
 import baritone.api.utils.TypeUtils;
 import baritone.api.utils.gui.BaritoneToast;
@@ -965,6 +966,25 @@ public final class Settings {
      * Set to 0 to disable.
      */
     public final Setting<Integer> mineLocalRescanRadius = new Setting<>(1);
+
+    /**
+     * The world seed used for ore prediction. Set it with #seed set (or leave empty in singleplayer
+     * to use the integrated server's seed).
+     */
+    public final Setting<String> seed = new Setting<>("");
+
+    /**
+     * Whether to use seed-based ore prediction as an extra source of mining targets.
+     * <p>
+     * AUTO only uses predicted positions that agree with the blocks the client can see, ALWAYS
+     * trusts the prediction even when the client block is different (for ore obfuscation servers).
+     */
+    public final Setting<SeedOrePrediction> seedOrePrediction = new Setting<>(SeedOrePrediction.OFF);
+
+    /**
+     * Never keep more than this many predicted ore positions as mining targets.
+     */
+    public final Setting<Integer> seedOrePredictionMaxLocations = new Setting<>(512);
 
     /**
      * After finding this many instances of the target block in the cache, it will stop expanding outward the chunk search.

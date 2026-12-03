@@ -228,6 +228,9 @@ public class SettingsUtil {
         STRING(String.class, String::new),
         MIRROR(Mirror.class, Mirror::valueOf, Mirror::name),
         ROTATION(Rotation.class, Rotation::valueOf, Rotation::name),
+        SEED_ORE_PREDICTION(SeedOrePrediction.class,
+                str -> SeedOrePrediction.valueOf(str.trim().toUpperCase(java.util.Locale.US)),
+                SeedOrePrediction::name),
         COLOR(
                 Color.class,
                 str -> new Color(Integer.parseInt(str.split(",")[0]), Integer.parseInt(str.split(",")[1]), Integer.parseInt(str.split(",")[2])),

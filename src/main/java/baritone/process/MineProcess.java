@@ -25,7 +25,10 @@ import baritone.api.process.IMineProcess;
 import baritone.api.process.PathingCommand;
 import baritone.api.process.PathingCommandType;
 import baritone.api.utils.*;
+import baritone.api.utils.SeedOrePrediction;
 import baritone.api.utils.input.Input;
+import baritone.command.defaults.SeedCommand;
+import baritone.utils.seed.SeedOrePredictor;
 import baritone.cache.CachedChunk;
 import baritone.pathing.movement.CalculationContext;
 import baritone.pathing.movement.MovementHelper;
@@ -64,6 +67,10 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private GoalRunAway branchPointRunaway;
     private int desiredQuantity;
     private int tickCount;
+    private int seedTick;
+
+    /** Predicted ore positions of the current seed, merged into the ordinary known locations. */
+    private final Set<BlockPos> seedTargets = new HashSet<>();
 
     /** Minimum time to wait for a drop to appear before checking whether it has settled. */
     private static final long MIN_SETTLE_MS = 100L;
@@ -155,6 +162,9 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
 
         updateLoucaSystem();
+        if (++seedTick % 20 == 0) {
+            refreshSeedTargets();
+        }
         PathingCommand collect = collectDrops();
         if (collect != null) {
             return collect;
@@ -385,6 +395,52 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
      * behind. Re-check the small cube around the broken block and remember anything the scan
      * skipped; the regular prune is what rejects blocks that are not actually mineable.
      */
+    /**
+     * Ask the seed predictor for ores around the player and use them as extra mining targets.
+     * AUTO only keeps positions whose actual client block matches the filter; ALWAYS trusts the
+     * prediction even if the client sees something else.
+     */
+    private void refreshSeedTargets() {
+        SeedOrePrediction mode = Baritone.settings().seedOrePrediction.value;
+        if (mode == SeedOrePrediction.OFF) {
+            seedTargets.clear();
+            return;
+        }
+        Long seed = SeedCommand.currentSeed();
+        BlockOptionalMetaLookup filter = filterFilter();
+        if (seed == null || filter == null || !(ctx.world() instanceof net.minecraft.client.multiplayer.ClientLevel level)) {
+            seedTargets.clear();
+            return;
+        }
+        int radius = 6;
+        int centerX = ctx.playerFeet().getX() >> 4;
+        int centerZ = ctx.playerFeet().getZ() >> 4;
+        List<BlockPos> found = new ArrayList<>();
+        for (int dx = -radius; dx <= radius; dx++) {
+            for (int dz = -radius; dz <= radius; dz++) {
+                for (SeedOrePredictor.PredictedOre ore : SeedOrePredictor.predictChunk(level,
+                        new net.minecraft.world.level.ChunkPos(centerX + dx, centerZ + dz), seed)) {
+                    if (ore.states().stream().noneMatch(filter::has)) {
+                        continue;
+                    }
+                    if (mode == SeedOrePrediction.AUTO) {
+                        if (!filter.has(level.getBlockState(ore.pos()))) {
+                            continue;
+                        }
+                    }
+                    found.add(ore.pos());
+                }
+            }
+        }
+        BlockPos feet = ctx.playerFeet();
+        found.sort(Comparator.comparingDouble(feet::distSqr));
+        int max = Baritone.settings().seedOrePredictionMaxLocations.value;
+        seedTargets.clear();
+        for (int i = 0; i < found.size() && i < max; i++) {
+            seedTargets.add(found.get(i));
+        }
+    }
+
     private void rescanAround(BlockPos broken) {
         int radius = Baritone.settings().mineLocalRescanRadius.value;
         if (radius <= 0 || filter == null) {
@@ -490,10 +546,13 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
 
         boolean legit = Baritone.settings().legitMine.value;
-        List<BlockPos> locs = knownOreLocations;
+        List<BlockPos> locs = new ArrayList<>(knownOreLocations);
+        if (Baritone.settings().seedOrePrediction.value != SeedOrePrediction.OFF) {
+            locs.addAll(seedTargets);
+        }
         if (!locs.isEmpty()) {
             CalculationContext context = new CalculationContext(baritone);
-            List<BlockPos> locs2 = prune(context, new ArrayList<>(locs), filter, Baritone.settings().mineMaxOreLocationsCount.value, blacklist, droppedItemsScan());
+            List<BlockPos> locs2 = prune(context, new ArrayList<>(locs), filter, Baritone.settings().mineMaxOreLocationsCount.value, blacklist, droppedItemsScan(), seedTargets);
             // can't reassign locs, gotta make a new var locs2, because we use it in a lambda right here, and variables you use in a lambda must be effectively final
             Goal goal = new GoalComposite(locs2.stream().map(loc -> coalesce(loc, locs2, context)).toArray(Goal[]::new));
             knownOreLocations = locs2;
@@ -687,7 +746,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             }
         }
 
-        locs = prune(ctx, locs, filter, max, blacklist, dropped);
+        locs = prune(ctx, locs, filter, max, blacklist, dropped, Collections.emptyList());
 
         if (!untracked.isEmpty() || (Baritone.settings().extendCacheOnThreshold.value && locs.size() < max)) {
             locs.addAll(BaritoneAPI.getProvider().getWorldScanner().scanChunkRadius(
@@ -701,7 +760,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
 
         locs.addAll(alreadyKnown);
 
-        return prune(ctx, locs, filter, max, blacklist, dropped);
+        return prune(ctx, locs, filter, max, blacklist, dropped, Collections.emptyList());
     }
 
     private boolean addNearby() {
@@ -738,11 +797,11 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                 }
             }
         }
-        knownOreLocations = prune(new CalculationContext(baritone), knownOreLocations, filter, Baritone.settings().mineMaxOreLocationsCount.value, blacklist, dropped);
+        knownOreLocations = prune(new CalculationContext(baritone), knownOreLocations, filter, Baritone.settings().mineMaxOreLocationsCount.value, blacklist, dropped, seedTargets);
         return true;
     }
 
-    private static List<BlockPos> prune(CalculationContext ctx, List<BlockPos> locs2, BlockOptionalMetaLookup filter, int max, List<BlockPos> blacklist, List<BlockPos> dropped) {
+    private static List<BlockPos> prune(CalculationContext ctx, List<BlockPos> locs2, BlockOptionalMetaLookup filter, int max, List<BlockPos> blacklist, List<BlockPos> dropped, Collection<BlockPos> keep) {
         dropped.removeIf(drop -> {
             for (BlockPos pos : locs2) {
                 if (pos.distSqr(drop) <= 9 && filter.has(ctx.get(pos.getX(), pos.getY(), pos.getZ())) && MineProcess.plausibleToBreak(ctx, pos)) { // TODO maybe drop also has to be supported? no lava below?
@@ -756,7 +815,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                 .distinct()
 
                 // remove any that are within loaded chunks that aren't actually what we want
-                .filter(pos -> !ctx.bsi.worldContainsLoadedChunk(pos.getX(), pos.getZ()) || filter.has(ctx.get(pos.getX(), pos.getY(), pos.getZ())) || dropped.contains(pos))
+                .filter(pos -> !ctx.bsi.worldContainsLoadedChunk(pos.getX(), pos.getZ()) || filter.has(ctx.get(pos.getX(), pos.getY(), pos.getZ())) || dropped.contains(pos) || keep.contains(pos))
 
                 // remove any that are implausible to mine (encased in bedrock, or touching lava)
                 .filter(pos -> MineProcess.plausibleToBreak(ctx, pos))
