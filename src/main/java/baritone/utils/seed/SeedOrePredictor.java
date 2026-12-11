@@ -4,7 +4,6 @@ import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderLookup;
-import net.minecraft.core.QuartPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.data.registries.VanillaRegistries;
 import net.minecraft.resources.Identifier;
@@ -25,7 +24,7 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.dimension.LevelStem;
 import net.minecraft.world.level.levelgen.GenerationStep;
 import net.minecraft.world.level.levelgen.Heightmap;
-import net.minecraft.world.level.levelgen.WorldGenerationContext;
+import net.minecraft.world.level.levelgen.VerticalAnchor;
 import net.minecraft.world.level.levelgen.WorldgenRandom;
 import net.minecraft.world.level.levelgen.feature.AbstractOreFeature;
 import net.minecraft.world.level.levelgen.feature.BlockReplacement;
@@ -54,7 +53,7 @@ public final class SeedOrePredictor {
     }
 
     private record OreSpec(PlacedFeature feature, ResourceKey<Level> dimension, int index, int step,
-                           IntProvider count, HeightProvider height, WorldGenerationContext context,
+                           IntProvider count, HeightProvider height, VerticalAnchor.Context context,
                            int rarity, float discard, int size, boolean scattered,
                            Set<BlockState> states) {
     }
@@ -125,7 +124,7 @@ public final class SeedOrePredictor {
                 if (y < level.getMinY() || y >= level.getMaxY()) {
                     continue;
                 }
-                Holder<Biome> biome = chunk.getNoiseBiome(QuartPos.fromBlock(x), QuartPos.fromBlock(y), QuartPos.fromBlock(z));
+                Holder<Biome> biome = chunk.getBiome(x, y, z);
                 if (!biomesWith(spec, biome)) {
                     continue;
                 }
@@ -264,7 +263,7 @@ public final class SeedOrePredictor {
         if (states.isEmpty()) {
             return;
         }
-        WorldGenerationContext context = new WorldGenerationContext(generator,
+        VerticalAnchor.Context context = VerticalAnchor.Context.from(generator,
                 LevelHeightAccessor.create(level.getMinY(), level.getHeight()));
         out.add(new OreSpec(feature, level.dimension(), index, step, count, height, context, rarity,
                 oreFeature.discardChanceOnAirExposure(), oreFeature.size(),
