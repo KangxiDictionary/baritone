@@ -55,7 +55,6 @@
   "baritone.setting.rightClickSpeed.description": "How many ticks between right clicks are allowed. Default\nin game is 4.",
   "baritone.setting.randomLooking113.description": "How many degrees to randomize the yaw every tick. Set to 0\nto disable.",
   "baritone.setting.blockReachDistance.description": "Block reach distance.",
-  "baritone.setting.blockBreakSpeed.description": "How many ticks between breaking a block and starting to\nbreak the next block. Default in game is 6 ticks.",
   "baritone.setting.randomLooking.description": "How many degrees to randomize the pitch and yaw every\ntick. Set to 0 to disable.",
   "baritone.setting.costHeuristic.description": "This is the big A* setting. As long as your cost heuristic\nis an *underestimate*, it's guaranteed to find you the\nbest path.",
   "baritone.setting.pathingMaxChunkBorderFetch.description": "The maximum number of times it will fetch outside loaded\nor cached chunks before assuming that pathing has reached\nthe end of the known area, and...",

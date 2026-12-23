@@ -17,9 +17,7 @@
 
 package baritone.utils;
 
-import baritone.api.BaritoneAPI;
 import baritone.api.utils.IPlayerContext;
-import baritone.utils.accessor.IPlayerControllerMP;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.phys.BlockHitResult;
@@ -30,12 +28,8 @@ import net.minecraft.world.phys.HitResult;
  * @since 8/25/2018
  */
 public final class BlockBreakHelper {
-    // base ticks between block breaks caused by tick logic
-    private static final int BASE_BREAK_DELAY = 1;
-
     private final IPlayerContext ctx;
     private boolean wasHitting;
-    private int breakDelayTimer = 0;
 
     BlockBreakHelper(IPlayerContext ctx) {
         this.ctx = ctx;
@@ -51,29 +45,17 @@ public final class BlockBreakHelper {
     }
 
     public void tick(boolean isLeftClick) {
-        if (breakDelayTimer > 0) {
-            breakDelayTimer--;
-            return;
-        }
         HitResult trace = ctx.objectMouseOver();
         boolean isBlockTrace = trace != null && trace.getType() == HitResult.Type.BLOCK;
 
         if (isLeftClick && isBlockTrace) {
+            BlockHitResult hit = (BlockHitResult) trace;
+            // Keep vanilla's controller in charge of starting, advancing and finishing the break.
+            // continueDestroyBlock also owns the vanilla destroyDelay between blocks; replacing
+            // it with a fixed timer makes fast tools pause longer than vanilla does.
             ctx.playerController().setHittingBlock(wasHitting);
-            if (ctx.playerController().hasBrokenBlock()) {
-                ctx.playerController().syncHeldItem();
-                ctx.playerController().clickBlock(((BlockHitResult) trace).getBlockPos(), ((BlockHitResult) trace).getDirection());
+            if (ctx.playerController().onPlayerDamageBlock(hit.getBlockPos(), hit.getDirection())) {
                 ctx.player().swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
-            } else {
-                if (ctx.playerController().onPlayerDamageBlock(((BlockHitResult) trace).getBlockPos(), ((BlockHitResult) trace).getDirection())) {
-                    ctx.player().swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, false);
-                }
-                if (ctx.playerController().hasBrokenBlock()) { // block broken this tick
-                    // break delay timer only applies for multi-tick block breaks like vanilla
-                    breakDelayTimer = BaritoneAPI.getSettings().blockBreakSpeed.value - BASE_BREAK_DELAY;
-                    // must reset controller's destroy delay to prevent the client from delaying itself unnecessarily
-                    ((IPlayerControllerMP) ctx.minecraft().gameMode).setDestroyDelay(0);
-                }
             }
             // if true, we're breaking a block. if false, we broke the block this tick
             wasHitting = !ctx.playerController().hasBrokenBlock();
