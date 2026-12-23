@@ -59,6 +59,9 @@ public abstract class Movement implements IMovement, MovementHelper {
 
     private Double cost;
 
+    /** Block the movement was aiming at last tick, to avoid oscillating between equal targets. */
+    private BlockPos aimTarget;
+
     public List<BlockPos> toBreakCached = null;
     public List<BlockPos> toPlaceCached = null;
     public List<BlockPos> toWalkIntoCached = null;
@@ -379,9 +382,12 @@ public abstract class Movement implements IMovement, MovementHelper {
             }
         }
         if (!candidates.isEmpty()) {
-            Optional<BlockAim.Aim> aim = BlockAim.best(ctx, candidates, ctx.playerController().getBlockReachDistance());
+            Optional<BlockAim.Aim> aim = BlockAim.best(ctx, candidates,
+                    ctx.playerController().getBlockReachDistance(), BlockAim.defaultCost(), aimTarget,
+                    BlockAim.TURN_HYSTERESIS);
             if (aim.isPresent()) {
                 BlockPos blockPos = aim.get().pos();
+                aimTarget = blockPos;
                 MovementHelper.switchToBestToolFor(ctx, BlockStateInterface.get(ctx, blockPos));
                 state.setTarget(new MovementState.MovementTarget(aim.get().rotation(), true));
                 if (BlockAim.isAimedAt(ctx, aim.get())) {

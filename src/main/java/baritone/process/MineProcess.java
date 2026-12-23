@@ -95,6 +95,8 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
 
     /** The ore the crosshair was on last tick, watched to notice when it actually breaks. */
     private BlockPos breakingOre;
+    /** The reachable target the direct-mining shortcut chose last tick. */
+    private BlockPos aimTarget;
     private long collectQuietUntil;
     private long collectDeadline;
 
@@ -193,12 +195,19 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                 return null;
             }
         }
-        List<BlockPos> directCandidates = new ArrayList<>(curr);
-        if (Baritone.settings().seedOrePrediction.value != SeedOrePrediction.OFF) {
-            directCandidates.addAll(seedTargets);
+        List<BlockPos> directCandidates;
+        if (veinActive) {
+            // Finish the current vein before aiming at any other cluster.
+            directCandidates = new ArrayList<>(veinRemaining);
+        } else {
+            directCandidates = new ArrayList<>(curr);
+            if (Baritone.settings().seedOrePrediction.value != SeedOrePrediction.OFF) {
+                directCandidates.addAll(seedTargets);
+            }
         }
         baritone.getInputOverrideHandler().clearAllKeys();
         Optional<BlockAim.Aim> direct = pickReachableTarget(directCandidates);
+        aimTarget = direct.map(BlockAim.Aim::pos).orElse(null);
         if (direct.isPresent() && isSafeToCancel) {
             BlockPos pos = direct.get().pos();
             baritone.getLookBehavior().updateTarget(direct.get().rotation(), true);
@@ -251,7 +260,8 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (close.size() > 32) {
             close = new ArrayList<>(close.subList(0, 32));
         }
-        return BlockAim.best(ctx, close, reach);
+        return BlockAim.best(ctx, close, reach, BlockAim.defaultCost(), aimTarget,
+                BlockAim.TURN_HYSTERESIS);
     }
 
     private boolean isMiningTarget(BlockPos pos) {
@@ -642,12 +652,16 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (Baritone.settings().seedOrePrediction.value != SeedOrePrediction.OFF) {
             locs.addAll(seedTargets);
         }
-        if (!locs.isEmpty()) {
+        List<BlockPos> goalLocs = veinActive ? new ArrayList<>(veinRemaining) : locs;
+        if (!goalLocs.isEmpty()) {
             CalculationContext context = new CalculationContext(baritone);
-            List<BlockPos> locs2 = prune(context, new ArrayList<>(locs), filter, Baritone.settings().mineMaxOreLocationsCount.value, blacklist, droppedTargets(), seedTargets);
+            List<BlockPos> allLocs = prune(context, new ArrayList<>(locs), filter, Baritone.settings().mineMaxOreLocationsCount.value, blacklist, droppedTargets(), seedTargets);
+            List<BlockPos> locs2 = veinActive
+                    ? prune(context, new ArrayList<>(goalLocs), filter, Baritone.settings().mineMaxOreLocationsCount.value, blacklist, droppedTargets(), goalLocs)
+                    : allLocs;
             // can't reassign locs, gotta make a new var locs2, because we use it in a lambda right here, and variables you use in a lambda must be effectively final
             Goal goal = new GoalComposite(locs2.stream().map(loc -> coalesce(loc, locs2, context)).toArray(Goal[]::new));
-            knownOreLocations = locs2;
+            knownOreLocations = allLocs;
             return new PathingCommand(goal, legit ? PathingCommandType.FORCE_REVALIDATE_GOAL_AND_PATH : PathingCommandType.REVALIDATE_GOAL_AND_PATH);
         }
         // we don't know any ore locations at the moment
@@ -978,6 +992,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
         this.desiredQuantity = quantity;
         this.breakingOre = null;
+        this.aimTarget = null;
         this.collectQuietUntil = 0;
         this.collectDeadline = 0;
         this.veinRemaining.clear();

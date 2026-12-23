@@ -40,6 +40,15 @@ import java.util.Optional;
 public final class BlockAim {
 
     /**
+     * A cheaper rotation must beat the current target by this much (in squared degrees) before
+     * selection moves away from it. This keeps two visually equivalent blocks from fighting over
+     * the crosshair as the smoothed rotation shifts by a fraction of a degree.
+     */
+    public static final double TURN_HYSTERESIS = 25.0; // 5 degrees
+
+    private static final double COST_EPSILON = 1.0e-9;
+
+    /**
      * A block together with the rotation that reaches it.
      */
     public record Aim(BlockPos pos, Rotation rotation) {}
@@ -71,18 +80,26 @@ public final class BlockAim {
     }
 
     public static Optional<Aim> best(IPlayerContext ctx, Iterable<? extends BlockPos> blocks, double reach) {
-        return best(ctx, blocks, reach, defaultCost());
+        return best(ctx, blocks, reach, defaultCost(), null, 0);
+    }
+
+    public static Optional<Aim> best(IPlayerContext ctx, Iterable<? extends BlockPos> blocks, double reach, Cost cost) {
+        return best(ctx, blocks, reach, cost, null, 0);
     }
 
     /**
      * Select the cheapest reachable candidate. A block that the client is already in the middle
      * of breaking is kept if it is still one of the candidates, because switching targets throws
-     * away the accumulated breaking progress (and therefore wastes ticks).
+     * away the accumulated breaking progress (and therefore wastes ticks). If a preferred block
+     * is supplied it is kept unless another block is cheaper by at least {@code hysteresis}.
      */
-    public static Optional<Aim> best(IPlayerContext ctx, Iterable<? extends BlockPos> blocks, double reach, Cost cost) {
+    public static Optional<Aim> best(IPlayerContext ctx, Iterable<? extends BlockPos> blocks, double reach,
+                                     Cost cost, BlockPos preferred, double hysteresis) {
         BlockPos active = activeBreak(ctx);
-        Aim best = null;
-        double bestCost = Double.POSITIVE_INFINITY;
+        Aim bestOther = null;
+        double bestOtherCost = Double.POSITIVE_INFINITY;
+        Aim preferredAim = null;
+        double preferredCost = Double.POSITIVE_INFINITY;
         for (BlockPos block : blocks) {
             Optional<Rotation> rotation = RotationUtils.reachable(ctx, block, reach);
             if (rotation.isEmpty()) {
@@ -93,12 +110,43 @@ public final class BlockAim {
                 return Optional.of(aim);
             }
             double candidateCost = cost.cost(ctx, rotation.get());
-            if (candidateCost < bestCost) {
-                best = aim;
-                bestCost = candidateCost;
+            if (block.equals(preferred)) {
+                preferredAim = aim;
+                preferredCost = candidateCost;
+            } else if (better(ctx, aim, candidateCost, bestOther, bestOtherCost)) {
+                bestOther = aim;
+                bestOtherCost = candidateCost;
             }
         }
-        return Optional.ofNullable(best);
+        if (preferredAim != null && (bestOther == null
+                || bestOtherCost >= preferredCost - hysteresis - COST_EPSILON)) {
+            return Optional.of(preferredAim);
+        }
+        return Optional.ofNullable(bestOther);
+    }
+
+    private static boolean better(IPlayerContext ctx, Aim candidate, double candidateCost,
+                                  Aim current, double currentCost) {
+        if (current == null) {
+            return true;
+        }
+        if (candidateCost < currentCost - COST_EPSILON) {
+            return true;
+        }
+        if (candidateCost > currentCost + COST_EPSILON) {
+            return false;
+        }
+        double candidateDistance = ctx.playerHead().distanceToSqr(
+                candidate.pos().getX() + 0.5, candidate.pos().getY() + 0.5, candidate.pos().getZ() + 0.5);
+        double currentDistance = ctx.playerHead().distanceToSqr(
+                current.pos().getX() + 0.5, current.pos().getY() + 0.5, current.pos().getZ() + 0.5);
+        if (candidateDistance < currentDistance - COST_EPSILON) {
+            return true;
+        }
+        if (candidateDistance > currentDistance + COST_EPSILON) {
+            return false;
+        }
+        return candidate.pos().asLong() < current.pos().asLong();
     }
 
     public static Optional<Rotation> rotation(IPlayerContext ctx, BlockPos block, double reach) {
