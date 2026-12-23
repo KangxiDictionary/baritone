@@ -796,7 +796,7 @@ public final class Settings {
     public final Setting<Boolean> elytraFreeLook = new Setting<>(true);
 
     /**
-     * Forces the client-sided yaw rotation to an average of the last {@link #smoothLookTicks} of server-sided rotations.
+     * Forces the client-sided yaw and pitch rotation to an average of the last {@link #smoothLookTicks} target rotations.
      */
     public final Setting<Boolean> smoothLook = new Setting<>(true);
 

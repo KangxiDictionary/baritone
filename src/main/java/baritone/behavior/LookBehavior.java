@@ -103,22 +103,20 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
             case POST: {
                 // Reset the player's rotations back to their original values
                 if (this.prevRotation != null) {
-                    this.smoothYawBuffer.addLast(this.target.rotation.getYaw());
-                    while (this.smoothYawBuffer.size() > Baritone.settings().smoothLookTicks.value) {
-                        this.smoothYawBuffer.removeFirst();
-                    }
-                    this.smoothPitchBuffer.addLast(this.target.rotation.getPitch());
-                    while (this.smoothPitchBuffer.size() > Baritone.settings().smoothLookTicks.value) {
-                        this.smoothPitchBuffer.removeFirst();
-                    }
                     if (this.target.mode == Target.Mode.SERVER) {
                         ctx.player().setYRot(this.prevRotation.getYaw());
                         ctx.player().setXRot(this.prevRotation.getPitch());
                     } else if (ctx.player().isFallFlying() ? Baritone.settings().elytraSmoothLook.value : Baritone.settings().smoothLook.value) {
-                        ctx.player().setYRot((float) this.smoothYawBuffer.stream().mapToDouble(d -> d).average().orElse(this.prevRotation.getYaw()));
-                        if (ctx.player().isFallFlying()) {
-                            ctx.player().setXRot((float) this.smoothPitchBuffer.stream().mapToDouble(d -> d).average().orElse(this.prevRotation.getPitch()));
+                        this.smoothYawBuffer.addLast(this.target.rotation.getYaw());
+                        while (this.smoothYawBuffer.size() > Baritone.settings().smoothLookTicks.value) {
+                            this.smoothYawBuffer.removeFirst();
                         }
+                        this.smoothPitchBuffer.addLast(this.target.rotation.getPitch());
+                        while (this.smoothPitchBuffer.size() > Baritone.settings().smoothLookTicks.value) {
+                            this.smoothPitchBuffer.removeFirst();
+                        }
+                        ctx.player().setYRot((float) this.smoothYawBuffer.stream().mapToDouble(d -> d).average().orElse(this.prevRotation.getYaw()));
+                        ctx.player().setXRot((float) this.smoothPitchBuffer.stream().mapToDouble(d -> d).average().orElse(this.prevRotation.getPitch()));
                     }
                     //ctx.player().xRotO = prevRotation.getPitch();
                     //ctx.player().yRotO = prevRotation.getYaw();
@@ -149,6 +147,8 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
     public void onWorldEvent(WorldEvent event) {
         this.serverRotation = null;
         this.target = null;
+        this.smoothYawBuffer.clear();
+        this.smoothPitchBuffer.clear();
     }
 
     public void pig() {
@@ -172,14 +172,16 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
      * should minimize visible movement from while smooth look is enabled.
      */
     public Rotation getSmoothedRotation(Rotation fallback) {
-        if (this.smoothYawBuffer.isEmpty()) {
+        boolean smooth = ctx.player().isFallFlying()
+                ? Baritone.settings().elytraSmoothLook.value
+                : Baritone.settings().smoothLook.value;
+        if (!smooth || (this.smoothYawBuffer.isEmpty() && this.smoothPitchBuffer.isEmpty())) {
             return fallback;
         }
-        float yaw = (float) this.smoothYawBuffer.stream().mapToDouble(d -> d).average().orElse(fallback.getYaw());
-        float pitch = fallback.getPitch();
-        if (ctx.player().isFallFlying() && !this.smoothPitchBuffer.isEmpty()) {
-            pitch = (float) this.smoothPitchBuffer.stream().mapToDouble(d -> d).average().orElse(fallback.getPitch());
-        }
+        float yaw = (float) this.smoothYawBuffer.stream().mapToDouble(d -> d)
+                .average().orElse(fallback.getYaw());
+        float pitch = (float) this.smoothPitchBuffer.stream().mapToDouble(d -> d)
+                .average().orElse(fallback.getPitch());
         return new Rotation(yaw, pitch);
     }
 

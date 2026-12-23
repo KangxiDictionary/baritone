@@ -114,7 +114,7 @@
   "baritone.setting.freeLook.description": "Move without having to force the client-sided rotations.",
   "baritone.setting.blockFreeLook.description": "Break and place blocks without having to force the client-\nsided rotations. Requires freeLook.",
   "baritone.setting.elytraFreeLook.description": "Automatically elytra fly without having to force the\nclient-sided rotations.",
-  "baritone.setting.smoothLook.description": "Forces the client-sided yaw rotation to an average of the\nlast smoothLookTicks of server-sided rotations.",
+  "baritone.setting.smoothLook.description": "Forces the client-sided yaw and pitch rotation to an\naverage of the last smoothLookTicks target rotations.",
   "baritone.setting.elytraSmoothLook.description": "Same as smoothLook but for elytra flying.",
   "baritone.setting.smoothLookTicks.description": "The number of ticks to average across for smoothLook;.",
   "baritone.setting.remainWithExistingLookDirection.description": "When true, the player will remain with its existing look\ndirection as often as possible. Although, in some cases\nthis can get it stuck, hence this...",
