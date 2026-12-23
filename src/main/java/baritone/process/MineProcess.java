@@ -48,6 +48,7 @@ import net.minecraft.world.level.block.FallingBlock;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 import static baritone.api.pathing.movement.ActionCosts.COST_INF;
@@ -71,6 +72,14 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
 
     /** Predicted ore positions of the current seed, merged into the ordinary known locations. */
     private final Set<BlockPos> seedTargets = new HashSet<>();
+
+    /**
+     * Targets discovered by the local rescan around broken blocks. This is kept separate from
+     * knownOreLocations because the asynchronous rescan replaces that list and would otherwise
+     * discard a target that was only found locally. Written on the main thread, read by the
+     * asynchronous rescan, hence the concurrent set.
+     */
+    private final Set<BlockPos> localTargets = ConcurrentHashMap.newKeySet();
 
     /** Minimum time to wait for a drop to appear before checking whether it has settled. */
     private static final long MIN_SETTLE_MS = 100L;
@@ -171,6 +180,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
         int mineGoalUpdateInterval = Baritone.settings().mineGoalUpdateInterval.value;
         List<BlockPos> curr = new ArrayList<>(knownOreLocations);
+        curr.addAll(localTargets);
         // rescan does nothing in legit mode, so don't copy the chunk provider and spin up a thread for it to do nothing
         if (mineGoalUpdateInterval != 0 && tickCount++ % mineGoalUpdateInterval == 0 && !Baritone.settings().legitMine.value) { // big brain
             CalculationContext context = new CalculationContext(baritone, true);
@@ -326,18 +336,21 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
      * A block of the target type just disappeared. Track the rest of the connected vein; when the
      * last block of it is gone, stop and collect the drops.
      */
-    private void onTargetBroken(BlockPos broken, long now) {
+    private void onTargetBroken(BlockPos broken, Set<BlockPos> nearby, long now) {
         if (!veinActive || !veinRemaining.contains(broken)) {
             // a new round: the vein is whatever is still connected to where this block was
             veinRemaining.clear();
             roundMined.clear();
             roundMined.add(broken);
             veinRemaining.addAll(veinAround(broken));
+            veinRemaining.addAll(nearby);
             veinActive = true;
         } else {
             veinRemaining.remove(broken);
             roundMined.add(broken);
+            veinRemaining.addAll(nearby);
         }
+        veinRemaining.remove(broken);
         if (veinRemaining.isEmpty()) {
             veinActive = false;
             beginCollect(now);
@@ -366,6 +379,9 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             if (!seen.add(pos)) {
                 continue;
             }
+            if (blacklist.contains(pos)) {
+                continue;
+            }
             if (Math.abs(pos.getX() - origin.getX()) > 24
                     || Math.abs(pos.getY() - origin.getY()) > 24
                     || Math.abs(pos.getZ() - origin.getZ()) > 24) {
@@ -389,12 +405,6 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         return found;
     }
 
-    /**
-     * A target block was just broken. The normal world scan can miss neighbours (its result
-     * limit or its early stop), and those are exactly the blocks of the vein that end up left
-     * behind. Re-check the small cube around the broken block and remember anything the scan
-     * skipped; the regular prune is what rejects blocks that are not actually mineable.
-     */
     /**
      * Ask the seed predictor for ores around the player and use them as extra mining targets.
      * AUTO only keeps positions whose actual client block matches the filter; ALWAYS trusts the
@@ -441,26 +451,37 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
     }
 
-    private void rescanAround(BlockPos broken) {
+    /**
+     * A target block was just broken. The normal world scan can miss neighbours (its result
+     * limit or its early stop), and those are exactly the blocks of the vein that end up left
+     * behind. Re-check the small cube around the broken block, remember anything the scan
+     * skipped, and return every target found there so the caller can fold them into the current
+     * vein round before deciding that the round is finished. The regular prune is still what
+     * rejects blocks that are not actually mineable.
+     */
+    private Set<BlockPos> rescanAround(BlockPos broken) {
+        Set<BlockPos> found = new HashSet<>();
         int radius = Baritone.settings().mineLocalRescanRadius.value;
         if (radius <= 0 || filter == null) {
-            return;
+            return found;
         }
         for (int dx = -radius; dx <= radius; dx++) {
             for (int dy = -radius; dy <= radius; dy++) {
                 for (int dz = -radius; dz <= radius; dz++) {
                     BlockPos pos = broken.offset(dx, dy, dz);
-                    if (knownOreLocations.contains(pos) || blacklist.contains(pos)) {
+                    if (blacklist.contains(pos)) {
                         continue;
                     }
                     BlockState state = baritone.bsi.get0(pos);
                     if (!filter.has(state)) {
                         continue;
                     }
-                    knownOreLocations.add(pos);
+                    found.add(pos);
+                    localTargets.add(pos);
                 }
             }
         }
+        return found;
     }
 
     /**
@@ -491,8 +512,10 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (breakingOre != null && baritone.bsi.get0(breakingOre).isAir()) {
             BlockPos broken = breakingOre;
             breakingOre = null;
-            onTargetBroken(broken, now);
-            rescanAround(broken);
+            // Discover neighbours before deciding that the round is over. A scan miss here must
+            // not turn into a premature drop-collection pause.
+            Set<BlockPos> nearby = rescanAround(broken);
+            onTargetBroken(broken, nearby, now);
         }
         BlockPos selected = ctx.getSelectedBlock().orElse(null);
         if (selected != null && knownOreLocations.contains(selected)
@@ -506,13 +529,22 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             // blocks of the vein can also be broken by the path executor while the crosshair is
             // elsewhere; a vein is finished when nothing of it is left standing
             Iterator<BlockPos> left = veinRemaining.iterator();
+            Set<BlockPos> nearby = new HashSet<>();
             while (left.hasNext()) {
                 BlockPos pos = left.next();
-                if (baritone.bsi.get0(pos).isAir()) {
+                BlockState state = baritone.bsi.get0(pos);
+                if (state.isAir()) {
                     left.remove();
                     roundMined.add(pos);
-                    rescanAround(pos);
+                    nearby.addAll(rescanAround(pos));
+                } else if (blacklist.contains(pos) || !filter.has(state)) {
+                    // This block can no longer be mined (blacklisted, or replaced by something
+                    // else). Do not let it keep the round open forever.
+                    left.remove();
                 }
+            }
+            if (!nearby.isEmpty()) {
+                veinRemaining.addAll(nearby);
             }
             if (veinRemaining.isEmpty()) {
                 veinActive = false;
@@ -546,7 +578,14 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
 
         boolean legit = Baritone.settings().legitMine.value;
+        for (BlockPos pos : new ArrayList<>(localTargets)) {
+            if (blacklist.contains(pos) || (baritone.bsi.worldContainsLoadedChunk(pos.getX(), pos.getZ())
+                    && !filter.has(baritone.bsi.get0(pos)))) {
+                localTargets.remove(pos);
+            }
+        }
         List<BlockPos> locs = new ArrayList<>(knownOreLocations);
+        locs.addAll(localTargets);
         if (Baritone.settings().seedOrePrediction.value != SeedOrePrediction.OFF) {
             locs.addAll(seedTargets);
         }
@@ -603,6 +642,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         List<BlockPos> dropped = droppedItemsScan();
         List<BlockPos> locs = searchWorld(context, filter, Baritone.settings().mineMaxOreLocationsCount.value, already, blacklist, dropped);
         locs.addAll(dropped);
+        locs.addAll(localTargets);
         if (locs.isEmpty() && !Baritone.settings().exploreForBlocks.value) {
             logDirect("No locations for " + filter + " known, cancelling");
             if (Baritone.settings().notificationOnMineFail.value) {
@@ -895,6 +935,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         this.dropStableTicks = 0;
         this.settleDeadline = 0;
         this.roundMined.clear();
+        this.localTargets.clear();
         this.knownOreLocations = new ArrayList<>();
         this.blacklist = new ArrayList<>();
         this.branchPoint = null;
