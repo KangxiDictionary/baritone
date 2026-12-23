@@ -108,6 +108,18 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private int directPlanHash;
     private int directPlanSeedTick = -1;
     private long directPlanFeet = Long.MIN_VALUE;
+    /**
+     * AUTO decides between DIRECT and WALK with {@link #chooseApproach}. Once WALK is chosen the
+     * process keeps following the path until it is idle at its goal, so direct mining cannot
+     * steal control halfway through a movement. DIRECT similarly finishes the reachable blocks
+     * of the current cluster before moving again.
+     */
+    private enum MiningApproach {
+        AUTO,
+        DIRECT,
+        WALK
+    }
+    private MiningApproach approach = MiningApproach.AUTO;
     private long collectQuietUntil;
     private long collectDeadline;
 
@@ -217,8 +229,26 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             }
         }
         baritone.getInputOverrideHandler().clearAllKeys();
-        boolean preferDirect = !veinActive || preferDirectMining(veinRemaining);
-        Optional<BlockAim.Aim> direct = preferDirect ? pickReachableTarget(directCandidates) : Optional.empty();
+        if (approach == MiningApproach.WALK) {
+            Goal walkGoal = baritone.getPathingBehavior().getGoal();
+            boolean idle = baritone.getPathingBehavior().getCurrent() == null
+                    && baritone.getPathingBehavior().getInProgress().isEmpty();
+            if (idle && (walkGoal == null || walkGoal.isInGoal(ctx.playerFeet()))) {
+                approach = MiningApproach.AUTO;
+            }
+        }
+        if (approach == MiningApproach.AUTO) {
+            approach = veinActive ? chooseApproach(veinRemaining) : MiningApproach.DIRECT;
+        }
+        Optional<BlockAim.Aim> direct = Optional.empty();
+        if (approach == MiningApproach.DIRECT) {
+            direct = pickReachableTarget(directCandidates);
+            if (direct.isEmpty() && !directCandidates.isEmpty()) {
+                // Nothing left in the current cluster is in reach: commit to walking to it
+                // instead of switching back and forth between walking and aiming.
+                approach = MiningApproach.WALK;
+            }
+        }
         aimTarget = direct.map(BlockAim.Aim::pos).orElse(null);
         if (direct.isPresent() && isSafeToCancel) {
             BlockPos pos = direct.get().pos();
@@ -284,15 +314,15 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
      * than the mining itself. It is cached briefly since it only changes when the cluster or the
      * player's position changes.
      */
-    private boolean preferDirectMining(Set<BlockPos> targets) {
+    private MiningApproach chooseApproach(Set<BlockPos> targets) {
         if (targets.isEmpty()) {
-            return true;
+            return MiningApproach.DIRECT;
         }
         int hash = targets.hashCode();
         long feet = ctx.playerFeet().asLong();
         if (directPlanSeedTick >= 0 && seedTick - directPlanSeedTick < 5
                 && directPlanHash == hash && directPlanFeet == feet) {
-            return directPlanResult;
+            return directPlanResult ? MiningApproach.DIRECT : MiningApproach.WALK;
         }
         boolean result;
         if (targets.size() > DIRECT_PLAN_MAX_TARGETS) {
@@ -311,7 +341,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         directPlanHash = hash;
         directPlanFeet = feet;
         directPlanResult = result;
-        return result;
+        return result ? MiningApproach.DIRECT : MiningApproach.WALK;
     }
 
     private boolean compareClusterPlans(Set<BlockPos> targets) {
@@ -542,6 +572,11 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             veinRemaining.clear();
             roundMined.clear();
             veinActive = true;
+            if (approach == MiningApproach.DIRECT) {
+                // The direct turn just finished one block; let the cost comparison decide how to
+                // continue with the rest of the newly opened cluster.
+                approach = MiningApproach.AUTO;
+            }
         }
         // Add to the live round rather than replacing it. A target broken out of order (for
         // example a log found by the path executor or a nearby scan before the flood fill saw it)
@@ -552,6 +587,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         veinRemaining.addAll(nearby);
         if (veinRemaining.isEmpty()) {
             veinActive = false;
+            approach = MiningApproach.AUTO;
             beginCollect(now);
         }
     }
@@ -1132,6 +1168,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         this.collectDeadline = 0;
         this.veinRemaining.clear();
         this.veinActive = false;
+        this.approach = MiningApproach.AUTO;
         this.collectingDrops = false;
         this.ignoreCalcFailureUntil = 0;
         this.lastDropPositions.clear();

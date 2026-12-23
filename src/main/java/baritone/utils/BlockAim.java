@@ -51,7 +51,6 @@ public final class BlockAim {
      * the crosshair as the smoothed rotation shifts by a fraction of a degree.
      */
     public static final double TURN_HYSTERESIS = 25.0; // 5 degrees
-    public static final double TURN_HYSTERESIS_DEGREES = 5.0;
 
     private static final double COST_EPSILON = 1.0e-9;
 
@@ -275,23 +274,6 @@ public final class BlockAim {
             return false;
         }
         return candidate.pos().asLong() < current.pos().asLong();
-    }
-
-    public static boolean isRotationClose(IPlayerContext ctx, Rotation rotation) {
-        return isRotationClose(ctx, rotation, TURN_HYSTERESIS_DEGREES);
-    }
-
-    public static boolean isRotationClose(IPlayerContext ctx, Rotation rotation, double degrees) {
-        Rotation current = referenceRotation(ctx);
-        float yaw = Math.abs(Rotation.normalizeYaw(rotation.getYaw() - current.getYaw()));
-        float pitch = Math.abs(rotation.getPitch() - current.getPitch());
-        return yaw <= degrees && pitch <= degrees;
-    }
-
-    public static boolean isYawClose(IPlayerContext ctx, Rotation rotation) {
-        Rotation current = referenceRotation(ctx);
-        return Math.abs(Rotation.normalizeYaw(rotation.getYaw() - current.getYaw()))
-                <= TURN_HYSTERESIS_DEGREES;
     }
 
     /**

@@ -175,18 +175,6 @@ public abstract class Movement implements IMovement, MovementHelper {
                 baritone.getLookBehavior().updateTarget(
                         rotation,
                         currentState.getTarget().hasToForceRotations()));
-        Rotation wanted = currentState.getTarget().getRotation().orElse(null);
-        if (wanted != null) {
-            boolean aligned = currentState.getTarget().hasToForceRotations()
-                    ? BlockAim.isRotationClose(ctx, wanted)
-                    : BlockAim.isYawClose(ctx, wanted);
-            if (!aligned) {
-                // Turning and moving at the same time makes the movement keys follow a yaw that
-                // is still changing (especially with smoothLook), so the player walks in the
-                // wrong direction. Finish the turn first; only sneaking may stay active.
-                currentState.getInputStates().replaceAll((input, forced) -> input == Input.SNEAK ? forced : false);
-            }
-        }
         baritone.getInputOverrideHandler().clearAllKeys();
         currentState.getInputStates().forEach((input, forced) -> {
             baritone.getInputOverrideHandler().setInputForceState(input, forced);
