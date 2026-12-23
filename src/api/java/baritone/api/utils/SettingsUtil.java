@@ -231,6 +231,9 @@ public class SettingsUtil {
         SEED_ORE_PREDICTION(SeedOrePrediction.class,
                 str -> SeedOrePrediction.valueOf(str.trim().toUpperCase(java.util.Locale.US)),
                 SeedOrePrediction::name),
+        TOOL_SELECTION(ToolSelectionMode.class,
+                str -> ToolSelectionMode.valueOf(str.trim().toUpperCase(java.util.Locale.US)),
+                ToolSelectionMode::name),
         COLOR(
                 Color.class,
                 str -> new Color(Integer.parseInt(str.split(",")[0]), Integer.parseInt(str.split(",")[1]), Integer.parseInt(str.split(",")[2])),

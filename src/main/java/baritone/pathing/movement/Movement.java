@@ -25,6 +25,7 @@ import baritone.api.pathing.path.IPathExecutor;
 import baritone.api.utils.*;
 import baritone.api.utils.input.Input;
 import baritone.behavior.PathingBehavior;
+import baritone.utils.BlockAim;
 import baritone.utils.BlockStateInterface;
 import java.util.*;
 import net.minecraft.core.BlockPos;
@@ -368,40 +369,35 @@ public abstract class Movement implements IMovement, MovementHelper {
         if (state.getStatus() == MovementStatus.WAITING) {
             return true;
         }
-        boolean somethingInTheWay = false;
+        List<BlockPos> candidates = new ArrayList<>();
         for (BetterBlockPos blockPos : positionsToBreak) {
             if (!ctx.world().getEntitiesOfClass(FallingBlockEntity.class, new AABB(0, 0, 0, 1, 1.1, 1).move(blockPos)).isEmpty() && Baritone.settings().pauseMiningForFallingBlocks.value) {
                 return false;
             }
             if (!MovementHelper.canWalkThrough(ctx, blockPos)) { // can't break air, so don't try
-                somethingInTheWay = true;
-                MovementHelper.switchToBestToolFor(ctx, BlockStateInterface.get(ctx, blockPos));
-                Optional<Rotation> reachable = RotationUtils.reachable(ctx, blockPos, ctx.playerController().getBlockReachDistance());
-                if (reachable.isPresent()) {
-                    Rotation rotTowardsBlock = reachable.get();
-                    state.setTarget(new MovementState.MovementTarget(rotTowardsBlock, true));
-                    if (ctx.isLookingAt(blockPos) || ctx.playerRotations().isReallyCloseTo(rotTowardsBlock)) {
-                        state.setInput(Input.CLICK_LEFT, true);
-                    }
-                    return false;
-                }
-                //get rekt minecraft
-                //i'm doing it anyway
-                //i dont care if theres snow in the way!!!!!!!
-                //you dont own me!!!!
-                state.setTarget(new MovementState.MovementTarget(RotationUtils.calcRotationFromVec3d(ctx.playerHead(),
-                        VecUtils.getBlockPosCenter(blockPos), ctx.playerRotations()), true)
-                );
-                // don't check selectedblock on this one, this is a fallback when we can't see any face directly, it's intended to be breaking the "incorrect" block
-                state.setInput(Input.CLICK_LEFT, true);
-                return false;
+                candidates.add(blockPos);
             }
         }
-        if (somethingInTheWay) {
-            // There's a block or blocks that we can't walk through, but we have no target rotation to reach any
-            // So don't return true, actually set state to unreachable
-            state.setStatus(MovementStatus.UNREACHABLE);
-            return true;
+        if (!candidates.isEmpty()) {
+            Optional<BlockAim.Aim> aim = BlockAim.best(ctx, candidates, ctx.playerController().getBlockReachDistance());
+            if (aim.isPresent()) {
+                BlockPos blockPos = aim.get().pos();
+                MovementHelper.switchToBestToolFor(ctx, BlockStateInterface.get(ctx, blockPos));
+                state.setTarget(new MovementState.MovementTarget(aim.get().rotation(), true));
+                if (BlockAim.isAimedAt(ctx, aim.get())) {
+                    state.setInput(Input.CLICK_LEFT, true);
+                }
+                return false;
+            }
+            // No face of any candidate is reachable. Keep the old fallback behaviour: look at the
+            // first block's center anyway and let the client sort out the rest.
+            BlockPos blockPos = candidates.get(0);
+            MovementHelper.switchToBestToolFor(ctx, BlockStateInterface.get(ctx, blockPos));
+            state.setTarget(new MovementState.MovementTarget(RotationUtils.calcRotationFromVec3d(ctx.playerHead(),
+                    VecUtils.getBlockPosCenter(blockPos), ctx.playerRotations()), true)
+            );
+            state.setInput(Input.CLICK_LEFT, true);
+            return false;
         }
         return true;
     }

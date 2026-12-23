@@ -21,6 +21,7 @@ import baritone.api.utils.Helper;
 import baritone.api.utils.NotificationHelper;
 import baritone.api.utils.SeedOrePrediction;
 import baritone.api.utils.SettingsUtil;
+import baritone.api.utils.ToolSelectionMode;
 import baritone.api.utils.TypeUtils;
 import baritone.api.utils.gui.BaritoneToast;
 import net.minecraft.client.Minecraft;
@@ -688,7 +689,11 @@ public final class Settings {
     public final Setting<Integer> chunkPackerQueueMaxSize = new Setting<>(2000);
 
     /**
-     * Fill in blocks behind you
+     * Fill in blocks behind you.
+     * <p>
+     * Recommended with {@code toolSelection} set to {@code silk_touch} (or
+     * {@code silk_touch,speed} as a fallback): blocks then drop themselves and can be used to
+     * fill the holes back in.
      */
     public final Setting<Boolean> backfill = new Setting<>(false);
 
@@ -921,6 +926,23 @@ public final class Settings {
      * touch tools over other tools of the same speed. This includes always choosing ANY silk touch tool over your hand.
      */
     public final Setting<Boolean> preferSilkTouch = new Setting<>(false);
+
+    /**
+     * Ordered list of tool selection modes.
+     * <p>
+     * {@code mending} and {@code silk_touch} restrict the candidates to tools with that
+     * enchantment. If such a tool is not in the hotbar (or cannot harvest this block), that
+     * restriction is skipped and the next entry is tried, so a list also acts as an explicit
+     * fallback chain. {@code speed} picks the fastest effective tool, {@code durability} picks the
+     * cheapest tool that can still harvest the block (hand and lower tiers first). The first
+     * selector in the list decides the ranking; {@code speed} is used if neither selector is
+     * present.
+     * <p>
+     * For example: {@code silk_touch,durability} uses the cheapest Silk Touch tool, falling back
+     * to the cheapest tool; {@code mending,speed} uses the fastest Mending tool, falling back to
+     * the fastest tool.
+     */
+    public final Setting<List<ToolSelectionMode>> toolSelection = new Setting<>(new ArrayList<>(List.of(ToolSelectionMode.SPEED)));
 
     /**
      * Don't stop walking forward when you need to break blocks in your way

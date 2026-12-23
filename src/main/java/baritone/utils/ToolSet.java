@@ -18,17 +18,24 @@
 package baritone.utils;
 
 import baritone.Baritone;
+import baritone.api.utils.ToolSelectionMode;
 import it.unimi.dsi.fastutil.objects.Object2DoubleOpenHashMap;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.tags.ItemTags;
 import net.minecraft.tags.TagKey;
 import net.minecraft.world.effect.MobEffects;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.ShearsItem;
+import net.minecraft.world.item.component.Tool;
 import net.minecraft.world.item.enchantment.Enchantment;
+import net.minecraft.world.item.enchantment.Repairable;
 import net.minecraft.world.item.enchantment.EnchantmentEffectComponents;
 import net.minecraft.world.item.enchantment.Enchantments;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
@@ -36,7 +43,10 @@ import net.minecraft.world.item.enchantment.effects.EnchantmentAttributeEffect;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.ToDoubleFunction;
 
 /**
@@ -67,6 +77,7 @@ public class ToolSet {
     private static final List<TagKey<Item>> materialTagsPriorityList = List.of(
         ItemTags.WOODEN_TOOL_MATERIALS,
         ItemTags.STONE_TOOL_MATERIALS,
+        ItemTags.COPPER_TOOL_MATERIALS,
         ItemTags.IRON_TOOL_MATERIALS,
         ItemTags.GOLD_TOOL_MATERIALS,
         ItemTags.DIAMOND_TOOL_MATERIALS,
@@ -102,24 +113,58 @@ public class ToolSet {
      * @param itemStack a possibly empty ItemStack
      * @return values from 0 up
      */
-    private int getMaterialCost(ItemStack itemStack) {
-        for (int i = 0; i < materialTagsPriorityList.size(); i++) {
-            final TagKey<Item> tag = materialTagsPriorityList.get(i);
-            if (itemStack.is(tag)) return i;
-        }
-        return -1;
+    static int getMaterialCost(ItemStack itemStack) {
+        if (itemStack.isEmpty()) return -1;
+        Repairable repairable = itemStack.get(DataComponents.REPAIRABLE);
+        TagKey<Item> repairMaterial = repairable == null ? null : repairable.items().unwrapKey().orElse(null);
+        Identifier id = BuiltInRegistries.ITEM.getKey(itemStack.getItem());
+        return materialCost(repairMaterial, id.getPath());
     }
 
-    public boolean hasSilkTouch(ItemStack stack) {
+    static int materialCost(TagKey<Item> repairMaterial, String itemPath) {
+        if (repairMaterial != null) {
+            int index = materialTagsPriorityList.indexOf(repairMaterial);
+            if (index >= 0) return index;
+        }
+        // Shears and some modded tools do not expose one of the vanilla repair tags.
+        String path = itemPath;
+        if (path.startsWith("wooden_")) return 0;
+        if (path.startsWith("stone_")) return 1;
+        if (path.startsWith("copper_")) return 2;
+        if (path.startsWith("iron_")) return 3;
+        if (path.startsWith("golden_")) return 4;
+        if (path.startsWith("diamond_")) return 5;
+        if (path.startsWith("netherite_")) return 6;
+        if (path.equals("shears")) return 3;
+        return materialTagsPriorityList.size();
+    }
+
+    private static boolean hasEnchantment(ItemStack stack, ResourceKey<Enchantment> enchantment) {
         ItemEnchantments enchantments = stack.getEnchantments();
-        for (Holder<Enchantment> enchant : enchantments.keySet()) {
-            // silk touch enchantment is still special cased as affecting block drops
-            // not possible to add custom attribute via datapack
-            if (enchant.is(Enchantments.SILK_TOUCH) && enchantments.getLevel(enchant) > 0) {
+        for (Holder<Enchantment> held : enchantments.keySet()) {
+            if (held.is(enchantment) && enchantments.getLevel(held) > 0) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static int getEnchantmentLevel(ItemStack stack, ResourceKey<Enchantment> enchantment) {
+        ItemEnchantments enchantments = stack.getEnchantments();
+        for (Holder<Enchantment> held : enchantments.keySet()) {
+            if (held.is(enchantment)) {
+                return enchantments.getLevel(held);
+            }
+        }
+        return 0;
+    }
+
+    public boolean hasSilkTouch(ItemStack stack) {
+        return hasEnchantment(stack, Enchantments.SILK_TOUCH);
+    }
+
+    public boolean hasMending(ItemStack stack) {
+        return hasEnchantment(stack, Enchantments.MENDING);
     }
 
     /**
@@ -134,6 +179,16 @@ public class ToolSet {
         return getBestSlot(b, preferSilkTouch, false);
     }
 
+    record Candidate(
+            int slot,
+            double speed,
+            boolean harvest,
+            int materialCost,
+            double durabilityCost,
+            boolean silkTouch,
+            boolean mending
+    ) {}
+
     public int getBestSlot(Block b, boolean preferSilkTouch, boolean pathingCalculation) {
 
         /*
@@ -144,39 +199,116 @@ public class ToolSet {
             return player.getInventory().getSelectedSlot();
         }
 
-        int best = 0;
-        double highestSpeed = Double.NEGATIVE_INFINITY;
-        int lowestCost = Integer.MIN_VALUE;
-        boolean bestSilkTouch = false;
         BlockState blockState = b.defaultBlockState();
+        List<Candidate> candidates = new ArrayList<>();
         for (int i = 0; i < 9; i++) {
             ItemStack itemStack = player.getInventory().getItem(i);
             if (!Baritone.settings().useSwordToMine.value && itemStack.is(ItemTags.SWORDS)) {
                 continue;
             }
-
-            if (Baritone.settings().itemSaver.value && (itemStack.getDamageValue() + Baritone.settings().itemSaverThreshold.value) >= itemStack.getMaxDamage() && itemStack.getMaxDamage() > 1) {
+            if (!itemStack.isEmpty() && itemStack.is(ItemTags.SPEARS)) {
+                // The Wiki: blocks cannot be broken with spears. Do not let a Mending or silk
+                // spear win a restriction and then fail to mine the block.
+                continue;
+            }
+            if (!itemStack.isEmpty()
+                    && itemStack.get(DataComponents.TOOL) == null
+                    && !(itemStack.getItem() instanceof ShearsItem)) {
+                // Not a block-breaking tool. The empty hand is still a valid candidate.
+                continue;
+            }
+            if (Baritone.settings().itemSaver.value
+                    && itemStack.getDamageValue() + Baritone.settings().itemSaverThreshold.value >= itemStack.getMaxDamage()
+                    && itemStack.getMaxDamage() > 1) {
                 continue;
             }
             double speed = calculateSpeedVsBlock(itemStack, blockState);
-            boolean silkTouch = hasSilkTouch(itemStack);
-            if (speed > highestSpeed) {
-                highestSpeed = speed;
-                best = i;
-                lowestCost = getMaterialCost(itemStack);
-                bestSilkTouch = silkTouch;
-            } else if (speed == highestSpeed) {
-                int cost = getMaterialCost(itemStack);
-                if ((cost < lowestCost && (silkTouch || !bestSilkTouch)) ||
-                        (preferSilkTouch && !bestSilkTouch && silkTouch)) {
-                    highestSpeed = speed;
-                    best = i;
-                    lowestCost = cost;
-                    bestSilkTouch = silkTouch;
-                }
-            }
+            if (speed < 0) continue;
+            boolean harvest = itemStack.isEmpty()
+                    ? !blockState.requiresCorrectToolForDrops()
+                    : itemStack.isCorrectToolForDrops(blockState);
+            Tool tool = itemStack.get(DataComponents.TOOL);
+            int damagePerBlock = itemStack.isEmpty() ? 0 : tool == null ? 1 : tool.damagePerBlock();
+            int unbreaking = getEnchantmentLevel(itemStack, Enchantments.UNBREAKING);
+            double durabilityCost = damagePerBlock / (1.0 + unbreaking);
+            candidates.add(new Candidate(
+                    i,
+                    speed,
+                    harvest,
+                    getMaterialCost(itemStack),
+                    durabilityCost,
+                    hasSilkTouch(itemStack),
+                    hasMending(itemStack)
+            ));
         }
-        return best;
+        if (candidates.isEmpty()) {
+            for (int i = 0; i < 9; i++) {
+                if (player.getInventory().getItem(i).isEmpty()) return i;
+            }
+            return player.getInventory().getSelectedSlot();
+        }
+
+        int currentSlot = player.getInventory().getSelectedSlot();
+        return selectCandidate(
+                candidates,
+                Baritone.settings().toolSelection.value,
+                preferSilkTouch,
+                blockState.requiresCorrectToolForDrops(),
+                currentSlot
+        );
+    }
+
+    static int selectCandidate(List<Candidate> candidates, List<ToolSelectionMode> modes, boolean preferSilkTouch, boolean requiresCorrectTool, int currentSlot) {
+        // Prefer a tool that can actually harvest the block when one exists. A wrong tool can be
+        // faster on paper but loses the drops.
+        if (requiresCorrectTool) {
+            List<Candidate> harvesters = candidates.stream().filter(Candidate::harvest).toList();
+            if (!harvesters.isEmpty()) candidates = new ArrayList<>(harvesters);
+        }
+        if (modes == null || modes.isEmpty()) modes = List.of(ToolSelectionMode.SPEED);
+        for (ToolSelectionMode mode : modes) {
+            if (!mode.isRestriction()) continue;
+            List<Candidate> restricted = candidates.stream()
+                    .filter(candidate -> mode == ToolSelectionMode.SILK_TOUCH ? candidate.silkTouch() : candidate.mending())
+                    .filter(candidate -> !requiresCorrectTool || candidate.harvest())
+                    .toList();
+            // A restriction that cannot be satisfied is skipped explicitly (fallback).
+            if (!restricted.isEmpty()) candidates = new ArrayList<>(restricted);
+        }
+
+        ToolSelectionMode ranking = modes.stream()
+                .filter(ToolSelectionMode::isSelector)
+                .findFirst()
+                .orElse(ToolSelectionMode.SPEED);
+        Comparator<Candidate> comparator = ranking == ToolSelectionMode.DURABILITY
+                ? durabilityOrder(preferSilkTouch)
+                : speedOrder(preferSilkTouch);
+        return candidates.stream()
+                .min(comparator
+                        .thenComparingInt(candidate -> candidate.slot() == currentSlot ? 0 : 1)
+                        .thenComparingInt(Candidate::slot))
+                .map(Candidate::slot)
+                .orElse(currentSlot);
+    }
+
+    private static Comparator<Candidate> speedOrder(boolean preferSilkTouch) {
+        Comparator<Candidate> comparator = Comparator.comparingDouble(Candidate::speed).reversed();
+        if (preferSilkTouch) {
+            comparator = comparator.thenComparingInt(candidate -> candidate.silkTouch() ? 0 : 1);
+        }
+        return comparator
+                .thenComparingInt(Candidate::materialCost)
+                .thenComparingDouble(Candidate::durabilityCost);
+    }
+
+    private static Comparator<Candidate> durabilityOrder(boolean preferSilkTouch) {
+        Comparator<Candidate> comparator = Comparator.comparingInt(Candidate::materialCost)
+                .thenComparingDouble(Candidate::durabilityCost)
+                .thenComparing(Comparator.comparingDouble(Candidate::speed).reversed());
+        if (preferSilkTouch) {
+            comparator = comparator.thenComparingInt(candidate -> candidate.silkTouch() ? 0 : 1);
+        }
+        return comparator;
     }
 
     /**
