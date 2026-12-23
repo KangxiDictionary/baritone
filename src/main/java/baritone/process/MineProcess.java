@@ -92,11 +92,22 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private static final double DROP_STABLE_DISTANCE_SQ = 0.05D * 0.05D;
     /** How long to spend walking to the drops of a vein. */
     private static final long COLLECT_WALK_MS = 4000L;
+    /** Sprinting speed, used only for the direct-vs-walk heuristic. */
+    private static final double WALK_BLOCKS_PER_TICK = 5.612 / 20.0;
+    private static final double WALK_DETOUR_FACTOR = 1.2;
+    /** Do not let the heuristic make the player walk for a tiny theoretical gain. */
+    private static final double WALK_MARGIN_TICKS = 5.0;
+    /** Above this, skip the greedy ray plan and keep the old "mine what is reachable" behaviour. */
+    private static final int DIRECT_PLAN_MAX_TARGETS = 32;
 
     /** The ore the crosshair was on last tick, watched to notice when it actually breaks. */
     private BlockPos breakingOre;
     /** The reachable target the direct-mining shortcut chose last tick. */
     private BlockPos aimTarget;
+    private boolean directPlanResult = true;
+    private int directPlanHash;
+    private int directPlanSeedTick = -1;
+    private long directPlanFeet = Long.MIN_VALUE;
     private long collectQuietUntil;
     private long collectDeadline;
 
@@ -206,7 +217,8 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             }
         }
         baritone.getInputOverrideHandler().clearAllKeys();
-        Optional<BlockAim.Aim> direct = pickReachableTarget(directCandidates);
+        boolean preferDirect = !veinActive || preferDirectMining(veinRemaining);
+        Optional<BlockAim.Aim> direct = preferDirect ? pickReachableTarget(directCandidates) : Optional.empty();
         aimTarget = direct.map(BlockAim.Aim::pos).orElse(null);
         if (direct.isPresent() && isSafeToCancel) {
             BlockPos pos = direct.get().pos();
@@ -262,6 +274,129 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
         return BlockAim.best(ctx, close, reach, BlockAim.defaultCost(), aimTarget,
                 BlockAim.TURN_HYSTERESIS);
+    }
+
+    /**
+     * Compare the whole vein, not a single block: turning and finishing everything that can be
+     * hit from here, versus walking to the part that cannot be hit from here first. The estimate
+     * is deliberately a heuristic (break time plus an angular turn estimate plus a walk-distance
+     * estimate), because running a full path search just to compare two options would cost more
+     * than the mining itself. It is cached briefly since it only changes when the cluster or the
+     * player's position changes.
+     */
+    private boolean preferDirectMining(Set<BlockPos> targets) {
+        if (targets.isEmpty()) {
+            return true;
+        }
+        int hash = targets.hashCode();
+        long feet = ctx.playerFeet().asLong();
+        if (directPlanSeedTick >= 0 && seedTick - directPlanSeedTick < 5
+                && directPlanHash == hash && directPlanFeet == feet) {
+            return directPlanResult;
+        }
+        boolean result;
+        if (targets.size() > DIRECT_PLAN_MAX_TARGETS) {
+            // Huge veins would make the greedy ray planning quadratic; at this size keep the old
+            // behaviour and mine whatever the current position can reach.
+            double reach = ctx.playerController().getBlockReachDistance();
+            result = targets.stream().anyMatch(pos -> {
+                BlockState state = baritone.bsi.get0(pos);
+                return !state.isAir() && filter.has(state)
+                        && RotationUtils.reachable(ctx, pos, reach).isPresent();
+            });
+        } else {
+            result = compareClusterPlans(targets);
+        }
+        directPlanSeedTick = seedTick;
+        directPlanHash = hash;
+        directPlanFeet = feet;
+        directPlanResult = result;
+        return result;
+    }
+
+    private boolean compareClusterPlans(Set<BlockPos> targets) {
+        double reach = ctx.playerController().getBlockReachDistance();
+        CalculationContext context = new CalculationContext(baritone);
+        Set<BlockPos> all = new LinkedHashSet<>();
+        double miningAll = 0;
+        for (BlockPos pos : targets) {
+            BlockState state = baritone.bsi.get0(pos);
+            if (state.isAir()) {
+                continue;
+            }
+            double speed = context.toolSet.getStrVsBlock(state);
+            if (speed <= 0) {
+                return false;
+            }
+            miningAll += 1.0 / speed + context.breakBlockAdditionalCost;
+            all.add(pos);
+        }
+        if (all.isEmpty()) {
+            return true;
+        }
+
+        // Best effort to finish the cluster without moving: greedily pick the ray that crosses
+        // the most remaining blocks, break those, then pick the next ray.
+        Set<BlockPos> remaining = new LinkedHashSet<>(all);
+        Rotation start = BlockAim.currentRotation(ctx);
+        Rotation from = start;
+        double directTicks = 0;
+        while (!remaining.isEmpty()) {
+            Optional<BlockAim.Aim> aim = BlockAim.plan(ctx, remaining, reach);
+            if (aim.isEmpty()) {
+                break;
+            }
+            directTicks += BlockAim.turnTicks(from, aim.get().rotation());
+            for (BlockPos hit : aim.get().targets()) {
+                BlockState state = baritone.bsi.get0(hit);
+                double speed = context.toolSet.getStrVsBlock(state);
+                if (speed > 0) {
+                    directTicks += 1.0 / speed + context.breakBlockAdditionalCost;
+                }
+            }
+            if (!remaining.removeAll(aim.get().targets())) {
+                break;
+            }
+            from = aim.get().rotation();
+        }
+        if (remaining.isEmpty()) {
+            return true;
+        }
+
+        double travelRemaining = walkTicks(remaining, reach);
+        double miningRemaining = 0;
+        for (BlockPos pos : remaining) {
+            BlockState state = baritone.bsi.get0(pos);
+            double speed = context.toolSet.getStrVsBlock(state);
+            if (speed > 0) {
+                miningRemaining += 1.0 / speed + context.breakBlockAdditionalCost;
+            }
+        }
+        double first = BlockAim.plan(ctx, all, reach)
+                .map(a -> BlockAim.turnTicks(start, a.rotation()))
+                .orElse(0.0);
+        // Option A: finish the reachable part now, then walk to the rest.
+        double directFirst = directTicks + travelRemaining + miningRemaining;
+        // Option B: walk to the rest first, then handle the whole cluster from there.
+        double walkFirst = travelRemaining + miningAll + first;
+        return directFirst <= walkFirst + WALK_MARGIN_TICKS;
+    }
+
+    private double walkTicks(Collection<BlockPos> targets, double reach) {
+        Vec3 eye = ctx.playerHead();
+        double nearest = Double.POSITIVE_INFINITY;
+        for (BlockPos pos : targets) {
+            nearest = Math.min(nearest, eye.distanceToSqr(
+                    pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5));
+        }
+        if (!Double.isFinite(nearest)) {
+            return 0;
+        }
+        double distance = Math.sqrt(nearest) - reach;
+        if (distance <= 0) {
+            return 0;
+        }
+        return distance / WALK_BLOCKS_PER_TICK * WALK_DETOUR_FACTOR;
     }
 
     private boolean isMiningTarget(BlockPos pos) {

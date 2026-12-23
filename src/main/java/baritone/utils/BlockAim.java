@@ -26,8 +26,14 @@ import baritone.api.utils.RotationUtils;
 import baritone.behavior.LookBehavior;
 import baritone.utils.accessor.IPlayerControllerMP;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
 
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Chooses which reachable block to look at and which rotation to use.
@@ -45,13 +51,18 @@ public final class BlockAim {
      * the crosshair as the smoothed rotation shifts by a fraction of a degree.
      */
     public static final double TURN_HYSTERESIS = 25.0; // 5 degrees
+    public static final double TURN_HYSTERESIS_DEGREES = 5.0;
 
     private static final double COST_EPSILON = 1.0e-9;
 
     /**
      * A block together with the rotation that reaches it.
      */
-    public record Aim(BlockPos pos, Rotation rotation) {}
+    public record Aim(BlockPos pos, Rotation rotation, List<BlockPos> targets) {
+        public Aim(BlockPos pos, Rotation rotation) {
+            this(pos, rotation, List.of(pos));
+        }
+    }
 
     /**
      * The cost of turning to a target rotation. Lower is better.
@@ -83,6 +94,18 @@ public final class BlockAim {
         return best(ctx, blocks, reach, defaultCost(), null, 0);
     }
 
+    /**
+     * A planning-only variant: it does not let the block that happens to be under the crosshair
+     * override the best ray, because this is used to compare complete ways of mining a cluster.
+     */
+    public static Optional<Aim> plan(IPlayerContext ctx, Iterable<? extends BlockPos> blocks, double reach) {
+        Set<BlockPos> targets = new LinkedHashSet<>();
+        for (BlockPos block : blocks) {
+            targets.add(block);
+        }
+        return best(ctx, targets, reach, defaultCost(), null, 0, false);
+    }
+
     public static Optional<Aim> best(IPlayerContext ctx, Iterable<? extends BlockPos> blocks, double reach, Cost cost) {
         return best(ctx, blocks, reach, cost, null, 0);
     }
@@ -95,34 +118,139 @@ public final class BlockAim {
      */
     public static Optional<Aim> best(IPlayerContext ctx, Iterable<? extends BlockPos> blocks, double reach,
                                      Cost cost, BlockPos preferred, double hysteresis) {
-        BlockPos active = activeBreak(ctx);
-        Aim bestOther = null;
-        double bestOtherCost = Double.POSITIVE_INFINITY;
-        Aim preferredAim = null;
-        double preferredCost = Double.POSITIVE_INFINITY;
+        Set<BlockPos> targets = new LinkedHashSet<>();
         for (BlockPos block : blocks) {
-            Optional<Rotation> rotation = RotationUtils.reachable(ctx, block, reach);
-            if (rotation.isEmpty()) {
-                continue;
-            }
-            Aim aim = new Aim(block, rotation.get());
-            if (active != null && active.equals(block)) {
-                return Optional.of(aim);
-            }
-            double candidateCost = cost.cost(ctx, rotation.get());
-            if (block.equals(preferred)) {
-                preferredAim = aim;
-                preferredCost = candidateCost;
-            } else if (better(ctx, aim, candidateCost, bestOther, bestOtherCost)) {
-                bestOther = aim;
-                bestOtherCost = candidateCost;
+            targets.add(block);
+        }
+        return best(ctx, targets, reach, cost, preferred, hysteresis, true);
+    }
+
+    private static Optional<Aim> best(IPlayerContext ctx, Set<BlockPos> targets, double reach,
+                                      Cost cost, BlockPos preferred, double hysteresis, boolean keepActive) {
+        BlockPos active = activeBreak(ctx);
+        if (!keepActive) {
+            active = null;
+        }
+        Aim bestAim = null;
+        int bestCount = -1;
+        double bestCost = Double.POSITIVE_INFINITY;
+        Aim activeAim = null;
+        int activeCount = -1;
+        double activeCost = Double.POSITIVE_INFINITY;
+        Aim preferredAim = null;
+        int preferredCount = -1;
+        double preferredCost = Double.POSITIVE_INFINITY;
+        for (BlockPos block : targets) {
+            // A block can be blocked by another *candidate* in front of it. Do not require
+            // RotationUtils.reachable here: aiming at the farther candidate is exactly how a
+            // straight line through several blocks gets discovered. targetsOnRay rejects rays
+            // whose first block is not a candidate.
+            List<Rotation> rotations = new ArrayList<>();
+            rotations.add(RotationUtils.calcRotationFromVec3d(ctx.playerHead(),
+                    new Vec3(block.getX() + 0.5, block.getY() + 0.5, block.getZ() + 0.5),
+                    ctx.playerRotations()));
+            RotationUtils.reachable(ctx, block, reach).ifPresent(rotations::add);
+            for (Rotation rotation : rotations) {
+                List<BlockPos> hits = targetsOnRay(ctx, rotation, reach, targets);
+                if (hits.isEmpty()) {
+                    continue;
+                }
+                Aim aim = new Aim(hits.get(0), rotation, List.copyOf(hits));
+                double candidateCost = cost.cost(ctx, rotation);
+                int count = hits.size();
+                if (active != null && active.equals(aim.pos())) {
+                    if (count > activeCount || (count == activeCount && candidateCost < activeCost - COST_EPSILON)) {
+                        activeAim = aim;
+                        activeCount = count;
+                        activeCost = candidateCost;
+                    }
+                    continue;
+                }
+                if (preferred != null && preferred.equals(aim.pos())) {
+                    if (count > preferredCount || (count == preferredCount && candidateCost < preferredCost - COST_EPSILON)) {
+                        preferredAim = aim;
+                        preferredCount = count;
+                        preferredCost = candidateCost;
+                    }
+                    continue;
+                }
+                if (count > bestCount
+                        || (count == bestCount && better(ctx, aim, candidateCost, bestAim, bestCost))) {
+                    bestAim = aim;
+                    bestCount = count;
+                    bestCost = candidateCost;
+                }
             }
         }
-        if (preferredAim != null && (bestOther == null
-                || bestOtherCost >= preferredCost - hysteresis - COST_EPSILON)) {
-            return Optional.of(preferredAim);
+        if (activeAim != null) {
+            return Optional.of(activeAim);
         }
-        return Optional.ofNullable(bestOther);
+        if (preferredAim != null) {
+            if (preferredCount > bestCount) {
+                return Optional.of(preferredAim);
+            }
+            if (preferredCount == bestCount && (bestAim == null
+                    || bestCost >= preferredCost - hysteresis - COST_EPSILON)) {
+                return Optional.of(preferredAim);
+            }
+        }
+        return Optional.ofNullable(bestAim);
+    }
+
+    /**
+     * Enumerate the rotations that reach each candidate block and keep the one whose ray crosses
+     * the most candidates (then the cheapest one). This models holding the attack key: a block
+     * behind the first hit is still in the same line and becomes reachable as soon as the first
+     * one breaks. A ray stops at the first non-candidate block, because that is what the client
+     * would hit instead.
+     */
+    private static List<BlockPos> targetsOnRay(IPlayerContext ctx, Rotation rotation, double reach, Set<BlockPos> targets) {
+        Vec3 eye = ctx.playerHead();
+        Vec3 direction = RotationUtils.calcLookDirectionFromRotation(rotation);
+        int x = (int) Math.floor(eye.x);
+        int y = (int) Math.floor(eye.y);
+        int z = (int) Math.floor(eye.z);
+        int stepX = direction.x > 0 ? 1 : direction.x < 0 ? -1 : 0;
+        int stepY = direction.y > 0 ? 1 : direction.y < 0 ? -1 : 0;
+        int stepZ = direction.z > 0 ? 1 : direction.z < 0 ? -1 : 0;
+        double deltaX = stepX == 0 ? Double.POSITIVE_INFINITY : Math.abs(1.0 / direction.x);
+        double deltaY = stepY == 0 ? Double.POSITIVE_INFINITY : Math.abs(1.0 / direction.y);
+        double deltaZ = stepZ == 0 ? Double.POSITIVE_INFINITY : Math.abs(1.0 / direction.z);
+        double maxX = stepX == 0 ? Double.POSITIVE_INFINITY
+                : (stepX > 0 ? (x + 1 - eye.x) / direction.x : (x - eye.x) / direction.x);
+        double maxY = stepY == 0 ? Double.POSITIVE_INFINITY
+                : (stepY > 0 ? (y + 1 - eye.y) / direction.y : (y - eye.y) / direction.y);
+        double maxZ = stepZ == 0 ? Double.POSITIVE_INFINITY
+                : (stepZ > 0 ? (z + 1 - eye.z) / direction.z : (z - eye.z) / direction.z);
+        List<BlockPos> hits = new ArrayList<>();
+        double distance = 0;
+        while (distance <= reach) {
+            BlockPos pos = new BlockPos(x, y, z);
+            BlockState state = ctx.world().getBlockState(pos);
+            if (targets.contains(pos)) {
+                if (!state.isAir()) {
+                    hits.add(pos);
+                }
+            } else if (!state.isAir() && !state.getShape(ctx.world(), pos).isEmpty()) {
+                break;
+            }
+            double next = Math.min(maxX, Math.min(maxY, maxZ));
+            if (next > reach) {
+                break;
+            }
+            if (maxX <= maxY && maxX <= maxZ) {
+                x += stepX;
+                maxX += deltaX;
+            } else if (maxY <= maxZ) {
+                y += stepY;
+                maxY += deltaY;
+            } else {
+                z += stepZ;
+                maxZ += deltaZ;
+            }
+            distance = next;
+        }
+        return hits;
     }
 
     private static boolean better(IPlayerContext ctx, Aim candidate, double candidateCost,
@@ -149,6 +277,31 @@ public final class BlockAim {
         return candidate.pos().asLong() < current.pos().asLong();
     }
 
+    public static boolean isRotationClose(IPlayerContext ctx, Rotation rotation) {
+        return isRotationClose(ctx, rotation, TURN_HYSTERESIS_DEGREES);
+    }
+
+    public static boolean isRotationClose(IPlayerContext ctx, Rotation rotation, double degrees) {
+        Rotation current = referenceRotation(ctx);
+        float yaw = Math.abs(Rotation.normalizeYaw(rotation.getYaw() - current.getYaw()));
+        float pitch = Math.abs(rotation.getPitch() - current.getPitch());
+        return yaw <= degrees && pitch <= degrees;
+    }
+
+    public static boolean isYawClose(IPlayerContext ctx, Rotation rotation) {
+        Rotation current = referenceRotation(ctx);
+        return Math.abs(Rotation.normalizeYaw(rotation.getYaw() - current.getYaw()))
+                <= TURN_HYSTERESIS_DEGREES;
+    }
+
+    /**
+     * The rotation the player is actually seeing. With smooth look enabled this is the average
+     * currently shown by LookBehavior, not the last raw target the process asked for.
+     */
+    public static Rotation currentRotation(IPlayerContext ctx) {
+        return referenceRotation(ctx);
+    }
+
     public static Optional<Rotation> rotation(IPlayerContext ctx, BlockPos block, double reach) {
         return best(ctx, java.util.List.of(block), reach).map(Aim::rotation);
     }
@@ -161,6 +314,11 @@ public final class BlockAim {
         float yaw = Math.abs(Rotation.normalizeYaw(to.getYaw() - from.getYaw()));
         float pitch = Math.abs(to.getPitch() - from.getPitch());
         return yaw * yaw + pitch * pitch;
+    }
+
+    /** Heuristic time to perform a turn, using a modest mouse/aim speed. */
+    public static double turnTicks(Rotation from, Rotation to) {
+        return Math.sqrt(turnCost(from, to)) / 20.0;
     }
 
     private static Rotation referenceRotation(IPlayerContext ctx) {
