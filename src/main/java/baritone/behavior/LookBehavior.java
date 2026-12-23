@@ -166,6 +166,23 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
         return Optional.empty();
     }
 
+    /**
+     * The rotation the client is currently showing after smooth look averaging, or the fallback
+     * when no smoothed rotation has been recorded yet. This is the rotation a target selector
+     * should minimize visible movement from while smooth look is enabled.
+     */
+    public Rotation getSmoothedRotation(Rotation fallback) {
+        if (this.smoothYawBuffer.isEmpty()) {
+            return fallback;
+        }
+        float yaw = (float) this.smoothYawBuffer.stream().mapToDouble(d -> d).average().orElse(fallback.getYaw());
+        float pitch = fallback.getPitch();
+        if (ctx.player().isFallFlying() && !this.smoothPitchBuffer.isEmpty()) {
+            pitch = (float) this.smoothPitchBuffer.stream().mapToDouble(d -> d).average().orElse(fallback.getPitch());
+        }
+        return new Rotation(yaw, pitch);
+    }
+
     @Override
     public void onPlayerRotationMove(RotationMoveEvent event) {
         if (this.target != null) {

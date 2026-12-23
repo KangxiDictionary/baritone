@@ -17,9 +17,13 @@
 
 package baritone.utils;
 
+import baritone.Baritone;
+import baritone.api.BaritoneAPI;
+import baritone.api.IBaritone;
 import baritone.api.utils.IPlayerContext;
 import baritone.api.utils.Rotation;
 import baritone.api.utils.RotationUtils;
+import baritone.behavior.LookBehavior;
 import baritone.utils.accessor.IPlayerControllerMP;
 import net.minecraft.core.BlockPos;
 
@@ -57,8 +61,17 @@ public final class BlockAim {
 
     private BlockAim() {}
 
+    /**
+     * The default cost used by block aiming. With smooth look enabled, the displayed client
+     * rotation is the average of the recent targets, not the last raw target; measure the visible
+     * turn from that rotation so target selection stays consistent with what the player sees.
+     */
+    public static Cost defaultCost() {
+        return (ctx, target) -> turnCost(referenceRotation(ctx), target);
+    }
+
     public static Optional<Aim> best(IPlayerContext ctx, Iterable<? extends BlockPos> blocks, double reach) {
-        return best(ctx, blocks, reach, MINIMAL_TURN);
+        return best(ctx, blocks, reach, defaultCost());
     }
 
     /**
@@ -100,6 +113,21 @@ public final class BlockAim {
         float yaw = Math.abs(Rotation.normalizeYaw(to.getYaw() - from.getYaw()));
         float pitch = Math.abs(to.getPitch() - from.getPitch());
         return yaw * yaw + pitch * pitch;
+    }
+
+    private static Rotation referenceRotation(IPlayerContext ctx) {
+        Rotation fallback = ctx.playerRotations();
+        boolean smoothing = ctx.player().isFallFlying()
+                ? Baritone.settings().elytraSmoothLook.value
+                : Baritone.settings().smoothLook.value;
+        if (!smoothing) {
+            return fallback;
+        }
+        IBaritone baritone = BaritoneAPI.getProvider().getPrimaryBaritone();
+        if (baritone != null && baritone.getLookBehavior() instanceof LookBehavior look) {
+            return look.getSmoothedRotation(fallback);
+        }
+        return fallback;
     }
 
     private static BlockPos activeBreak(IPlayerContext ctx) {

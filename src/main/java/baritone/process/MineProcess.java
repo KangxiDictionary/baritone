@@ -104,7 +104,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
      * round, and stopping between its blocks only wastes time.
      */
     private final Set<BlockPos> veinRemaining = new HashSet<>();
-    private boolean veinActive;
+    private volatile boolean veinActive;
 
     /** The blocks of the current vein that have already been broken, i.e. the source of this round's drops. */
     private final Set<BlockPos> roundMined = new HashSet<>();
@@ -193,26 +193,20 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                 return null;
             }
         }
-        Optional<BlockPos> shaft = curr.stream()
-                .filter(pos -> pos.getX() == ctx.playerFeet().getX() && pos.getZ() == ctx.playerFeet().getZ())
-                .filter(pos -> pos.getY() >= ctx.playerFeet().getY())
-                .filter(pos -> !(BlockStateInterface.get(ctx, pos).getBlock() instanceof AirBlock)) // after breaking a block, it takes mineGoalUpdateInterval ticks for it to actually update this list =(
-                .min(Comparator.comparingDouble(ctx.playerFeet().above()::distSqr));
+        List<BlockPos> directCandidates = new ArrayList<>(curr);
+        if (Baritone.settings().seedOrePrediction.value != SeedOrePrediction.OFF) {
+            directCandidates.addAll(seedTargets);
+        }
         baritone.getInputOverrideHandler().clearAllKeys();
-        if (shaft.isPresent() && ctx.player().onGround()) {
-            BlockPos pos = shaft.get();
-            BlockState state = baritone.bsi.get0(pos);
-            if (!MovementHelper.avoidBreaking(baritone.bsi, pos.getX(), pos.getY(), pos.getZ(), state)) {
-                Optional<BlockAim.Aim> aim = BlockAim.best(ctx, List.of(pos), ctx.playerController().getBlockReachDistance());
-                if (aim.isPresent() && isSafeToCancel) {
-                    baritone.getLookBehavior().updateTarget(aim.get().rotation(), true);
-                    MovementHelper.switchToBestToolFor(ctx, ctx.world().getBlockState(pos));
-                    if (BlockAim.isAimedAt(ctx, aim.get())) {
-                        baritone.getInputOverrideHandler().setInputForceState(Input.CLICK_LEFT, true);
-                    }
-                    return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
-                }
+        Optional<BlockAim.Aim> direct = pickReachableTarget(directCandidates);
+        if (direct.isPresent() && isSafeToCancel) {
+            BlockPos pos = direct.get().pos();
+            baritone.getLookBehavior().updateTarget(direct.get().rotation(), true);
+            MovementHelper.switchToBestToolFor(ctx, ctx.world().getBlockState(pos));
+            if (BlockAim.isAimedAt(ctx, direct.get())) {
+                baritone.getInputOverrideHandler().setInputForceState(Input.CLICK_LEFT, true);
             }
+            return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
         }
         PathingCommand command = updateGoal();
         if (command == null) {
@@ -222,6 +216,67 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             return null;
         }
         return command;
+    }
+
+    /**
+     * Pick a target block that can be mined from where the player is standing right now. The old
+     * "shaft" shortcut only handled blocks directly above the player, which made every target
+     * one block off-axis fall back to pathing (and sometimes to trying to stand inside the
+     * target or pillar up to it). Reach is what matters, not the column the player is standing in.
+     */
+    private Optional<BlockAim.Aim> pickReachableTarget(Collection<BlockPos> candidates) {
+        double reach = ctx.playerController().getBlockReachDistance();
+        Vec3 eye = ctx.playerHead();
+        double limit = (reach + 2.0) * (reach + 2.0);
+        List<BlockPos> close = new ArrayList<>();
+        for (BlockPos pos : candidates) {
+            if (blacklist.contains(pos)) {
+                continue;
+            }
+            double distSq = eye.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
+            if (distSq > limit) {
+                continue;
+            }
+            BlockState state = baritone.bsi.get0(pos);
+            if (state.isAir() || !filter.has(state)) {
+                continue;
+            }
+            if (MovementHelper.avoidBreaking(baritone.bsi, pos.getX(), pos.getY(), pos.getZ(), state)) {
+                continue;
+            }
+            close.add(pos);
+        }
+        close.sort(Comparator.comparingDouble(pos ->
+                eye.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5)));
+        if (close.size() > 32) {
+            close = new ArrayList<>(close.subList(0, 32));
+        }
+        return BlockAim.best(ctx, close, reach);
+    }
+
+    private boolean isMiningTarget(BlockPos pos) {
+        if (blacklist.contains(pos)) {
+            return false;
+        }
+        boolean predicted = Baritone.settings().seedOrePrediction.value != SeedOrePrediction.OFF
+                && seedTargets.contains(pos);
+        if (!knownOreLocations.contains(pos) && !localTargets.contains(pos) && !predicted) {
+            return false;
+        }
+        BlockState state = baritone.bsi.get0(pos);
+        if (state.isAir()) {
+            return false;
+        }
+        return filter.has(state) || predicted;
+    }
+
+    /**
+     * While a vein round is active, drops are handled by {@link #collectDrops()} after the whole
+     * vein is gone. Treating them as ordinary mining targets meanwhile makes a tall tree walk
+     * away to pick up drops between its logs.
+     */
+    private List<BlockPos> droppedTargets() {
+        return veinActive ? Collections.emptyList() : droppedItemsScan();
     }
 
 
@@ -338,20 +393,18 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
      * last block of it is gone, stop and collect the drops.
      */
     private void onTargetBroken(BlockPos broken, Set<BlockPos> nearby, long now) {
-        if (!veinActive || !veinRemaining.contains(broken)) {
-            // a new round: the vein is whatever is still connected to where this block was
+        if (!veinActive) {
             veinRemaining.clear();
             roundMined.clear();
-            roundMined.add(broken);
-            veinRemaining.addAll(veinAround(broken));
-            veinRemaining.addAll(nearby);
             veinActive = true;
-        } else {
-            veinRemaining.remove(broken);
-            roundMined.add(broken);
-            veinRemaining.addAll(nearby);
         }
+        // Add to the live round rather than replacing it. A target broken out of order (for
+        // example a log found by the path executor or a nearby scan before the flood fill saw it)
+        // must not make the rest of the current vein disappear.
+        roundMined.add(broken);
         veinRemaining.remove(broken);
+        veinRemaining.addAll(veinAround(broken));
+        veinRemaining.addAll(nearby);
         if (veinRemaining.isEmpty()) {
             veinActive = false;
             beginCollect(now);
@@ -519,8 +572,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             onTargetBroken(broken, nearby, now);
         }
         BlockPos selected = ctx.getSelectedBlock().orElse(null);
-        if (selected != null && knownOreLocations.contains(selected)
-                && !baritone.bsi.get0(selected).isAir()) {
+        if (selected != null && isMiningTarget(selected)) {
             breakingOre = selected;
             copy.put(selected, now + Baritone.settings().mineDropLoiterDurationMSThanksLouca.value);
         } else if (breakingOre != null && !baritone.bsi.get0(breakingOre).isAir()) {
@@ -592,7 +644,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
         if (!locs.isEmpty()) {
             CalculationContext context = new CalculationContext(baritone);
-            List<BlockPos> locs2 = prune(context, new ArrayList<>(locs), filter, Baritone.settings().mineMaxOreLocationsCount.value, blacklist, droppedItemsScan(), seedTargets);
+            List<BlockPos> locs2 = prune(context, new ArrayList<>(locs), filter, Baritone.settings().mineMaxOreLocationsCount.value, blacklist, droppedTargets(), seedTargets);
             // can't reassign locs, gotta make a new var locs2, because we use it in a lambda right here, and variables you use in a lambda must be effectively final
             Goal goal = new GoalComposite(locs2.stream().map(loc -> coalesce(loc, locs2, context)).toArray(Goal[]::new));
             knownOreLocations = locs2;
@@ -640,7 +692,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (Baritone.settings().legitMine.value) {
             return;
         }
-        List<BlockPos> dropped = droppedItemsScan();
+        List<BlockPos> dropped = droppedTargets();
         List<BlockPos> locs = searchWorld(context, filter, Baritone.settings().mineMaxOreLocationsCount.value, already, blacklist, dropped);
         locs.addAll(dropped);
         locs.addAll(localTargets);
@@ -805,7 +857,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     }
 
     private boolean addNearby() {
-        List<BlockPos> dropped = droppedItemsScan();
+        List<BlockPos> dropped = droppedTargets();
         knownOreLocations.addAll(dropped);
         BlockPos playerFeet = ctx.playerFeet();
         BlockStateInterface bsi = new BlockStateInterface(ctx);
