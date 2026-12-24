@@ -18,6 +18,7 @@
 package baritone.api.utils;
 
 import net.minecraft.SharedConstants;
+import net.minecraft.resources.Identifier;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LiquidBlock;
@@ -26,7 +27,9 @@ import org.junit.BeforeClass;
 import org.junit.Test;
 
 import java.util.List;
+import java.util.stream.Stream;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
@@ -49,6 +52,22 @@ public class BlockOptionalMetaLookupTest {
             assertTrue(lookup.has(source));
             assertFalse(lookup.has(flowing));
             assertFalse(lookup.blocks().get(0).matches(flowing));
+        }
+    }
+
+    @Test
+    public void unqualifiedTagResolvesOnlyWhenUnique() {
+        Identifier ores = Identifier.parse("minecraft:ores");
+        assertEquals(ores, BlockOptionalMetaLookup.resolveBlockTagId(
+                "#ores", Stream.of(ores, Identifier.parse("minecraft:logs"))));
+        assertEquals(ores, BlockOptionalMetaLookup.resolveBlockTagId(
+                "#minecraft:ores", Stream.empty()));
+        try {
+            BlockOptionalMetaLookup.resolveBlockTagId("#ores", Stream.of(
+                    Identifier.parse("minecraft:ores"), Identifier.parse("othermod:ores")));
+            throw new AssertionError("ambiguous tag was accepted");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(expected.getMessage().contains("Ambiguous"));
         }
     }
 }

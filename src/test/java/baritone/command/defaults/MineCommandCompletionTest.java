@@ -53,5 +53,7 @@ public class MineCommandCompletionTest {
         assertTrue(mine.contains("#minecraft:"));
         assertTrue(MineCommand.completeTagSelectors("#minecraft:", Stream.of("#minecraft:ores"))
                 .collect(Collectors.toList()).contains("#minecraft:ores"));
+        assertTrue(MineCommand.completeTagSelectors("#ores", Stream.of("#minecraft:ores"))
+                .collect(Collectors.toList()).contains("#minecraft:ores"));
     }
 }

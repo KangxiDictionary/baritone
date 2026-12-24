@@ -380,9 +380,11 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private void updateRenderTargets() {
         List<BlockPos> active = List.of();
         List<BlockPos> pending = List.of();
-        if (veinActive && filter != null) {
-            Set<BlockPos> activeSet = new HashSet<>(veinRemaining);
-            active = List.copyOf(activeSet);
+        if (filter != null) {
+            Set<BlockPos> activeSet = veinActive ? new HashSet<>(veinRemaining) : Set.of();
+            if (!activeSet.isEmpty()) {
+                active = List.copyOf(activeSet);
+            }
             Set<BlockPos> others = new LinkedHashSet<>(collectTargets());
             others.removeAll(activeSet);
             List<BlockPos> visible = new ArrayList<>();
@@ -523,8 +525,8 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     }
 
     /**
-     * Pending target clusters for the renderer. Empty while no cluster is active because the
-     * normal path goal already renders every target in that case.
+     * Pending target clusters for the renderer. This includes targets other than the active
+     * cluster, and stays populated while walking to drops after a cluster finishes.
      */
     public List<BlockPos> getPendingRenderTargets() {
         return renderPendingTargets;

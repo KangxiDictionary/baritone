@@ -85,7 +85,7 @@ public class BlockOptionalMetaLookup {
         if (!selector.startsWith("#")) {
             return Collections.singletonList(new BlockOptionalMeta(selector));
         }
-        Identifier id = Identifier.parse(selector.substring(1));
+        Identifier id = resolveBlockTagId(selector);
         TagKey<Block> tag = TagKey.create(Registries.BLOCK, id);
         List<BlockOptionalMeta> blocks = new ArrayList<>();
         for (Holder<Block> holder : BuiltInRegistries.BLOCK.getTagOrEmpty(tag)) {
@@ -95,6 +95,38 @@ public class BlockOptionalMetaLookup {
             throw new IllegalArgumentException("Unknown or empty block tag: " + selector);
         }
         return blocks;
+    }
+
+    /**
+     * Resolve a block tag selector. A fully qualified {@code #namespace:path} is used as-is;
+     * an unqualified {@code #path} is accepted only when exactly one namespace defines that
+     * block tag, which keeps shorthand convenient without making ambiguous selectors guess.
+     */
+    public static Identifier resolveBlockTagId(String selector) {
+        return resolveBlockTagId(selector, BuiltInRegistries.BLOCK.getTags()
+                .map(named -> named.key().location()));
+    }
+
+    public static Identifier resolveBlockTagId(String selector, Stream<Identifier> availableTags) {
+        if (!selector.startsWith("#")) {
+            throw new IllegalArgumentException("Not a block tag selector: " + selector);
+        }
+        String raw = selector.substring(1);
+        if (!raw.contains(":")) {
+            List<Identifier> matches = availableTags
+                    .filter(id -> id.getPath().equals(raw))
+                    .distinct()
+                    .sorted(Comparator.comparing(Identifier::toString))
+                    .toList();
+            if (matches.isEmpty()) {
+                throw new IllegalArgumentException("Unknown block tag: " + selector);
+            }
+            if (matches.size() > 1) {
+                throw new IllegalArgumentException("Ambiguous block tag: " + selector + " (matches " + matches + ")");
+            }
+            return matches.get(0);
+        }
+        return Identifier.parse(raw);
     }
 
     public boolean has(Block block) {

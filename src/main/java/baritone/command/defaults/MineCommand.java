@@ -55,7 +55,7 @@ public class MineCommand extends Command {
             try {
                 boms.addAll(BlockOptionalMetaLookup.parse(selector));
             } catch (IllegalArgumentException e) {
-                throw new CommandInvalidTypeException(args.consumed(), "a block or block tag");
+                throw new CommandInvalidTypeException(args.consumed(), "a block or block tag", e.getMessage(), e);
             }
         }
         BaritoneAPI.getProvider().getWorldScanner().repack(ctx);
@@ -99,8 +99,28 @@ public class MineCommand extends Command {
             candidates.add("#" + id.getNamespace() + ":");
         }
         return candidates.stream()
-                .filter(candidate -> candidate.startsWith(lower) && candidate.length() > prefix.length())
+                .filter(candidate -> matchesPrefix(lower, candidate) && candidate.length() > prefix.length())
                 .sorted();
+    }
+
+    /**
+     * Typing {@code #ores} should offer {@code #minecraft:ores}, while typing the fully qualified
+     * form should keep the normal prefix behavior.
+     */
+    private static boolean matchesPrefix(String lowerPrefix, String candidate) {
+        if (candidate.startsWith(lowerPrefix)) {
+            return true;
+        }
+        if (!lowerPrefix.startsWith("#") || lowerPrefix.indexOf(':', 1) >= 0) {
+            return false;
+        }
+        String bare = lowerPrefix.substring(1);
+        String body = candidate.startsWith("#") ? candidate.substring(1) : candidate;
+        int colon = body.indexOf(':');
+        if (colon < 0) {
+            return body.startsWith(bare);
+        }
+        return body.substring(colon + 1).startsWith(bare);
     }
 
     @Override
