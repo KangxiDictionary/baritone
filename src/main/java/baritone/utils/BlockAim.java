@@ -38,6 +38,7 @@ import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Random;
 import java.util.Set;
 
 /**
@@ -66,6 +67,11 @@ public final class BlockAim {
     public static final double TURN_HYSTERESIS = 25.0; // 5 degrees
 
     private static final double COST_EPSILON = 1.0e-9;
+    /**
+     * Keeps the random aim point stable for a target within one session, while still varying
+     * between launches instead of always using the block centre.
+     */
+    private static final long AIM_SALT = System.nanoTime();
 
     /**
      * A block together with the rotation that reaches it.
@@ -115,7 +121,7 @@ public final class BlockAim {
         for (BlockPos block : blocks) {
             targets.add(block);
         }
-        return best(ctx, targets, reach, defaultCost(), null, 0, false);
+        return best(ctx, targets, reach, defaultCost(), null, 0, false, false);
     }
 
     /**
@@ -168,11 +174,12 @@ public final class BlockAim {
         for (BlockPos block : blocks) {
             targets.add(block);
         }
-        return best(ctx, targets, reach, cost, preferred, hysteresis, true);
+        return best(ctx, targets, reach, cost, preferred, hysteresis, true, true);
     }
 
     private static Optional<Aim> best(IPlayerContext ctx, Set<BlockPos> targets, double reach,
-                                      Cost cost, BlockPos preferred, double hysteresis, boolean keepActive) {
+                                      Cost cost, BlockPos preferred, double hysteresis, boolean keepActive,
+                                      boolean randomize) {
         BlockPos active = activeBreak(ctx);
         if (!keepActive) {
             active = null;
@@ -229,18 +236,55 @@ public final class BlockAim {
             }
         }
         if (activeAim != null) {
-            return Optional.of(activeAim);
+            return Optional.of(finishAim(ctx, activeAim, targets, reach, randomize));
         }
         if (preferredAim != null) {
             if (preferredCount > bestCount) {
-                return Optional.of(preferredAim);
+                return Optional.of(finishAim(ctx, preferredAim, targets, reach, randomize));
             }
             if (preferredCount == bestCount && (bestAim == null
                     || bestCost >= preferredCost - hysteresis - COST_EPSILON)) {
-                return Optional.of(preferredAim);
+                return Optional.of(finishAim(ctx, preferredAim, targets, reach, randomize));
             }
         }
-        return Optional.ofNullable(bestAim);
+        return Optional.ofNullable(bestAim).map(aim -> finishAim(ctx, aim, targets, reach, randomize));
+    }
+
+    /**
+     * Pick the actual aim point for a target. The base rotation selected above points at a
+     * particular spot, often at the edge of the target when it was chosen to cover as many blocks
+     * as possible. Instead of shaking the desired rotation every tick, choose one random rotation
+     * inside the region that still produces the same hit list, and keep it for as long as this
+     * target is being aimed at.
+     */
+    private static Aim finishAim(IPlayerContext ctx, Aim aim, Set<BlockPos> targets, double reach, boolean randomize) {
+        if (!randomize || aim.targets().isEmpty()) {
+            return aim;
+        }
+        double yawRange = Math.max(0, BaritoneAPI.getSettings().randomLooking113.value);
+        double pitchRange = Math.max(0, BaritoneAPI.getSettings().randomLooking.value);
+        if (yawRange <= 0 && pitchRange <= 0) {
+            return aim;
+        }
+        Vec3 eye = ctx.playerHead();
+        BlockGetter world = ctx.world();
+        Rotation base = aim.rotation();
+        long seed = AIM_SALT ^ aim.targets().get(0).asLong()
+                ^ ((long) aim.targets().size() << 32) ^ Double.doubleToLongBits(reach);
+        Random random = new Random(seed);
+        List<BlockPos> expected = aim.targets();
+        for (int attempt = 0; attempt < 8; attempt++) {
+            // A target selected for maximum ray coverage can be at the edge of its visible
+            // region. Fall back to a smaller amplitude before giving up on adding any offset.
+            double scale = attempt < 4 ? 1.0 : (attempt < 6 ? 0.5 : 0.25);
+            float yawOffset = (random.nextFloat() - 0.5f) * (float) (yawRange * scale);
+            float pitchOffset = (random.nextFloat() - 0.5f) * (float) (pitchRange * scale);
+            Rotation candidate = new Rotation(base.getYaw() + yawOffset, base.getPitch() + pitchOffset).clamp();
+            if (targetsOnRay(eye, world, candidate, reach, targets).equals(expected)) {
+                return new Aim(aim.pos(), candidate, expected);
+            }
+        }
+        return aim;
     }
 
     /**

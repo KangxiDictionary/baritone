@@ -427,7 +427,8 @@ public final class Settings {
     public final Setting<Integer> rightClickSpeed = new Setting<>(4);
 
     /**
-     * How many degrees to randomize the yaw every tick. Set to 0 to disable
+     * Maximum yaw offset (in degrees) for the random aim point chosen inside the valid target
+     * region. The offset is chosen once per target, not re-rolled every tick. Set to 0 to disable.
      */
     public final Setting<Double> randomLooking113 = new Setting<>(2d);
 
@@ -437,7 +438,8 @@ public final class Settings {
     public final Setting<Float> blockReachDistance = new Setting<>(4.5f);
 
     /**
-     * How many degrees to randomize the pitch and yaw every tick. Set to 0 to disable
+     * Maximum pitch offset (in degrees) for the random aim point chosen inside the valid target
+     * region. The offset is chosen once per target, not re-rolled every tick. Set to 0 to disable.
      */
     public final Setting<Double> randomLooking = new Setting<>(0.01d);
 

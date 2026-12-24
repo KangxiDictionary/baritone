@@ -30,8 +30,8 @@ public interface ILookBehavior extends IBehavior {
     /**
      * Updates the current {@link ILookBehavior} target to target the specified rotations on the next tick. If any sort
      * of block interaction is required, {@code blockInteract} should be {@code true}. It is not guaranteed that the
-     * rotations set by the caller will be the exact rotations expressed by the client (This is due to settings like
-     * {@link Settings#randomLooking}). If the rotations produced by this behavior are required, then the
+     * rotations set by the caller will be the exact rotations expressed by the client (for example due to smoothing
+     * and mouse-speed limits). If the rotations produced by this behavior are required, then the
      * {@link #getAimProcessor() aim processor} should be used.
      *
      * @param rotation      The target rotations

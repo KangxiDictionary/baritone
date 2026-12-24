@@ -25,7 +25,6 @@ import baritone.api.behavior.look.ITickableAimProcessor;
 import baritone.api.event.events.*;
 import baritone.api.utils.IPlayerContext;
 import baritone.api.utils.Rotation;
-import baritone.behavior.look.ForkableRandom;
 import net.minecraft.network.protocol.game.ServerboundMovePlayerPacket;
 
 import java.util.ArrayDeque;
@@ -274,20 +273,13 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
     private static abstract class AbstractAimProcessor implements ITickableAimProcessor {
 
         protected final IPlayerContext ctx;
-        private final ForkableRandom rand;
-        private double randomYawOffset;
-        private double randomPitchOffset;
 
         public AbstractAimProcessor(IPlayerContext ctx) {
             this.ctx = ctx;
-            this.rand = new ForkableRandom();
         }
 
         private AbstractAimProcessor(final AbstractAimProcessor source) {
             this.ctx = source.ctx;
-            this.rand = source.rand.fork();
-            this.randomYawOffset = source.randomYawOffset;
-            this.randomPitchOffset = source.randomPitchOffset;
         }
 
         @Override
@@ -303,9 +295,6 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
                 desiredPitch = nudgeToLevel(desiredPitch);
             }
 
-            desiredYaw += this.randomYawOffset;
-            desiredPitch += this.randomPitchOffset;
-
             return new Rotation(
                     this.calculateMouseMove(prev.getYaw(), desiredYaw),
                     this.calculateMouseMove(prev.getPitch(), desiredPitch)
@@ -314,16 +303,9 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
 
         @Override
         public final void tick() {
-            // randomLooking
-            this.randomYawOffset = (this.rand.nextDouble() - 0.5) * Baritone.settings().randomLooking.value;
-            this.randomPitchOffset = (this.rand.nextDouble() - 0.5) * Baritone.settings().randomLooking.value;
-
-            // randomLooking113
-            double random = this.rand.nextDouble() - 0.5;
-            if (Math.abs(random) < 0.1) {
-                random *= 4;
-            }
-            this.randomYawOffset += random * Baritone.settings().randomLooking113.value;
+            // Aim randomization now happens once per chosen target inside BlockAim, inside the
+            // region where the ray still hits that target. Shaking the desired rotation every
+            // tick made targets near the edge of the crosshair impossible to mine.
         }
 
         @Override
