@@ -270,7 +270,7 @@ public final class BlockAim {
         BlockGetter world = ctx.world();
         Rotation base = aim.rotation();
         long seed = AIM_SALT ^ aim.targets().get(0).asLong()
-                ^ ((long) aim.targets().size() << 32) ^ Double.doubleToLongBits(reach);
+                ^ Double.doubleToLongBits(reach);
         Random random = new Random(seed);
         List<BlockPos> expected = aim.targets();
         for (int attempt = 0; attempt < 8; attempt++) {
