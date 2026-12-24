@@ -859,6 +859,13 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             return false;
         }
         BlockState below = ctx.world().getBlockState(feet.below());
+        if (filter != null && filter.has(below)) {
+            return false;
+        }
+        // Leaf canopies look like support but are usually unreachable from the ground.
+        if (below.getBlock() instanceof net.minecraft.world.level.block.LeavesBlock) {
+            return false;
+        }
         return !below.getCollisionShape(ctx.world(), feet.below()).isEmpty();
     }
 
