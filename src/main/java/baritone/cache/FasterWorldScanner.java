@@ -32,6 +32,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.*;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -123,14 +124,19 @@ public enum FasterWorldScanner implements IWorldScanner {
     private List<BlockPos> scanChunksInternal(IPlayerContext ctx, BlockOptionalMetaLookup lookup, List<ChunkPos> chunkPositions, int maxBlocks) {
         assert ctx.world() != null;
         try {
-            // p -> scanChunkInternal(ctx, lookup, p)
-            Stream<BlockPos> posStream = chunkPositions.parallelStream().flatMap(p -> scanChunkInternal(ctx, lookup, p, maxBlocks));
-            if (maxBlocks >= 0) {
-                // WARNING: this can be expensive if maxBlocks is large...
-                // see limit's javadoc
-                posStream = posStream.limit(maxBlocks);
+            // Each chunk is scanned with its own cap, but the cap must only be applied after
+            // comparing every loaded chunk. Applying it inside the parallel stream let one dense
+            // chunk (for example the player's chunk with deep ores) fill the entire result before
+            // a nearby target in the next chunk was even considered. This made the closest visible
+            // cluster lose to ores far below the player.
+            List<BlockPos> blocks = chunkPositions.parallelStream()
+                    .flatMap(p -> scanChunkInternal(ctx, lookup, p, maxBlocks))
+                    .collect(Collectors.toList());
+            blocks.sort(Comparator.comparingDouble(ctx.playerFeet()::distSqr));
+            if (maxBlocks >= 0 && blocks.size() > maxBlocks) {
+                return new ArrayList<>(blocks.subList(0, maxBlocks));
             }
-            return posStream.collect(Collectors.toList());
+            return blocks;
         } catch (Exception e) {
             e.printStackTrace();
             throw e;

@@ -120,6 +120,14 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         WALK
     }
     private MiningApproach approach = MiningApproach.AUTO;
+    /**
+     * Snapshot of the cluster blocks that actually need walking to. The walk goal must not
+     * include blocks that are already in reach, otherwise a composite goal is "satisfied" as soon
+     * as the player stands under one of them and the path stops before the rest is reached.
+     */
+    private final Set<BlockPos> walkTargets = new HashSet<>();
+    private volatile List<BlockPos> renderActiveTargets = List.of();
+    private volatile List<BlockPos> renderPendingTargets = List.of();
     private long collectQuietUntil;
     private long collectDeadline;
 
@@ -200,13 +208,13 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (++seedTick % 20 == 0) {
             refreshSeedTargets();
         }
+        updateRenderTargets();
         PathingCommand collect = collectDrops();
         if (collect != null) {
             return collect;
         }
         int mineGoalUpdateInterval = Baritone.settings().mineGoalUpdateInterval.value;
-        List<BlockPos> curr = new ArrayList<>(knownOreLocations);
-        curr.addAll(localTargets);
+        List<BlockPos> curr = collectTargets();
         // rescan does nothing in legit mode, so don't copy the chunk provider and spin up a thread for it to do nothing
         if (mineGoalUpdateInterval != 0 && tickCount++ % mineGoalUpdateInterval == 0 && !Baritone.settings().legitMine.value) { // big brain
             CalculationContext context = new CalculationContext(baritone, true);
@@ -224,21 +232,37 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             directCandidates = new ArrayList<>(veinRemaining);
         } else {
             directCandidates = new ArrayList<>(curr);
-            if (Baritone.settings().seedOrePrediction.value != SeedOrePrediction.OFF) {
-                directCandidates.addAll(seedTargets);
+        }
+        if (!veinActive) {
+            ensureActiveCluster();
+            if (veinActive) {
+                directCandidates = new ArrayList<>(veinRemaining);
+                updateRenderTargets();
             }
         }
         baritone.getInputOverrideHandler().clearAllKeys();
         if (approach == MiningApproach.WALK) {
+            walkTargets.removeIf(pos -> !targetStillValid(pos));
+            if (walkTargets.isEmpty()) {
+                approach = MiningApproach.AUTO;
+            }
+        }
+        if (approach == MiningApproach.WALK) {
             Goal walkGoal = baritone.getPathingBehavior().getGoal();
             boolean idle = baritone.getPathingBehavior().getCurrent() == null
                     && baritone.getPathingBehavior().getInProgress().isEmpty();
-            if (idle && (walkGoal == null || walkGoal.isInGoal(ctx.playerFeet()))) {
+            if (idle && walkGoal != null && walkGoal.isInGoal(ctx.playerFeet())) {
                 approach = MiningApproach.AUTO;
+                walkTargets.clear();
             }
         }
         if (approach == MiningApproach.AUTO) {
             approach = veinActive ? chooseApproach(veinRemaining) : MiningApproach.DIRECT;
+            if (approach == MiningApproach.WALK) {
+                enterWalk(veinActive ? veinRemaining : List.of());
+            } else {
+                walkTargets.clear();
+            }
         }
         Optional<BlockAim.Aim> direct = Optional.empty();
         if (approach == MiningApproach.DIRECT) {
@@ -246,7 +270,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             if (direct.isEmpty() && !directCandidates.isEmpty()) {
                 // Nothing left in the current cluster is in reach: commit to walking to it
                 // instead of switching back and forth between walking and aiming.
-                approach = MiningApproach.WALK;
+                enterWalk(directCandidates);
             }
         }
         aimTarget = direct.map(BlockAim.Aim::pos).orElse(null);
@@ -325,6 +349,189 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             }
         }
         return aim;
+    }
+
+    /**
+     * Commit to walking only to the blocks that are not already reachable. Using the whole vein
+     * here is what makes a traffic jam: GoalComposite reports success as soon as the player
+     * stands under any one target, so the walk ends while other targets are still untouched.
+     */
+    private void enterWalk(Collection<BlockPos> targets) {
+        walkTargets.clear();
+        if (filter != null) {
+            double reach = ctx.playerController().getBlockReachDistance();
+            for (BlockPos pos : targets) {
+                if (!targetStillValid(pos)) {
+                    continue;
+                }
+                if (!baritone.bsi.worldContainsLoadedChunk(pos.getX(), pos.getZ())
+                        || RotationUtils.reachableForAiming(ctx, pos, reach).isEmpty()) {
+                    walkTargets.add(pos);
+                }
+            }
+        }
+        approach = walkTargets.isEmpty() ? MiningApproach.DIRECT : MiningApproach.WALK;
+    }
+
+    /**
+     * Update the render snapshot on the main thread. PathRenderer runs on the render thread, so
+     * it must never iterate veinRemaining / knownOreLocations directly.
+     */
+    private void updateRenderTargets() {
+        List<BlockPos> active = List.of();
+        List<BlockPos> pending = List.of();
+        if (veinActive && filter != null) {
+            Set<BlockPos> activeSet = new HashSet<>(veinRemaining);
+            active = List.copyOf(activeSet);
+            Set<BlockPos> others = new LinkedHashSet<>(collectTargets());
+            others.removeAll(activeSet);
+            List<BlockPos> visible = new ArrayList<>();
+            for (BlockPos pos : others) {
+                if (visible.size() >= 512) {
+                    break;
+                }
+                if (!baritone.bsi.worldContainsLoadedChunk(pos.getX(), pos.getZ())) {
+                    continue;
+                }
+                BlockState state = baritone.bsi.get0(pos);
+                if (!state.isAir() && filter.has(state)) {
+                    visible.add(pos);
+                }
+            }
+            pending = List.copyOf(visible);
+        }
+        renderActiveTargets = active;
+        renderPendingTargets = pending;
+    }
+
+    /**
+     * One place that assembles all target sources. Every consumer (the goal, the direct picker,
+     * the renderer and the next async scan) must see the same set; assembling it differently in
+     * each place is how targets used to disappear or reappear between the mining, pathing and
+     * rendering code.
+     */
+    private List<BlockPos> collectTargets() {
+        if (filter != null) {
+            for (BlockPos pos : new ArrayList<>(localTargets)) {
+                if ((blacklist != null && blacklist.contains(pos))
+                        || (baritone.bsi.worldContainsLoadedChunk(pos.getX(), pos.getZ())
+                        && !filter.has(baritone.bsi.get0(pos)))) {
+                    localTargets.remove(pos);
+                }
+            }
+        }
+        List<BlockPos> locs = new ArrayList<>();
+        if (knownOreLocations != null) {
+            locs.addAll(knownOreLocations);
+        }
+        locs.addAll(localTargets);
+        if (Baritone.settings().seedOrePrediction.value != SeedOrePrediction.OFF) {
+            locs.addAll(seedTargets);
+        }
+        return locs;
+    }
+
+    /**
+     * A cached target in an unloaded chunk cannot be inspected yet; keep it instead of treating
+     * the placeholder air block as proof that it was mined. Once its chunk loads, normal pruning
+     * will remove it if it is gone or no longer matches the filter.
+     */
+    private boolean targetStillValid(BlockPos pos) {
+        if (filter == null || (blacklist != null && blacklist.contains(pos))) {
+            return false;
+        }
+        if (!baritone.bsi.worldContainsLoadedChunk(pos.getX(), pos.getZ())) {
+            return true;
+        }
+        BlockState state = baritone.bsi.get0(pos);
+        return !state.isAir() && filter.has(state);
+    }
+
+    /**
+     * Choose the nearest connected cluster when no cluster is active. Pathing used to receive
+     * every known target in one GoalComposite, so its heuristic (which discounts going down) could
+     * prefer deep ores over a coal pile right in front of the player. Selecting the nearest block
+     * makes the cluster choice explicit and keeps pending clusters for the renderer.
+     */
+    private void ensureActiveCluster() {
+        if (veinActive || filter == null) {
+            return;
+        }
+        List<BlockPos> targets = new ArrayList<>();
+        for (BlockPos pos : collectTargets()) {
+            if (targetStillValid(pos)) {
+                targets.add(pos);
+            }
+        }
+        if (targets.isEmpty()) {
+            return;
+        }
+        Set<BlockPos> unvisited = new LinkedHashSet<>(targets);
+        Vec3 eye = ctx.playerHead();
+        Set<BlockPos> best = null;
+        double bestDistance = Double.POSITIVE_INFINITY;
+        while (!unvisited.isEmpty()) {
+            BlockPos seed = unvisited.iterator().next();
+            Set<BlockPos> cluster = new HashSet<>();
+            ArrayDeque<BlockPos> queue = new ArrayDeque<>();
+            queue.add(seed);
+            unvisited.remove(seed);
+            while (!queue.isEmpty()) {
+                BlockPos pos = queue.poll();
+                cluster.add(pos);
+                for (int dx = -1; dx <= 1; dx++) {
+                    for (int dy = -1; dy <= 1; dy++) {
+                        for (int dz = -1; dz <= 1; dz++) {
+                            if (dx == 0 && dy == 0 && dz == 0) {
+                                continue;
+                            }
+                            BlockPos neighbour = pos.offset(dx, dy, dz);
+                            if (unvisited.remove(neighbour)) {
+                                queue.add(neighbour);
+                            }
+                        }
+                    }
+                }
+            }
+            double distance = cluster.stream()
+                    .mapToDouble(pos -> eye.distanceToSqr(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5))
+                    .min()
+                    .orElse(Double.POSITIVE_INFINITY);
+            if (distance < bestDistance - 1.0e-9) {
+                bestDistance = distance;
+                best = cluster;
+            }
+        }
+        if (best == null || best.isEmpty()) {
+            return;
+        }
+        // Keep the same 256 block cap as veinAround so one huge component cannot dominate the
+        // whole mining round.
+        if (best.size() > 256) {
+            best = best.stream()
+                    .sorted(Comparator.comparingDouble(pos -> eye.distanceToSqr(
+                            pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5)))
+                    .limit(256)
+                    .collect(Collectors.toCollection(LinkedHashSet::new));
+        }
+        veinRemaining.clear();
+        veinRemaining.addAll(best);
+        roundMined.clear();
+        walkTargets.clear();
+        approach = MiningApproach.AUTO;
+        veinActive = true;
+    }
+
+    /**
+     * Pending target clusters for the renderer. Empty while no cluster is active because the
+     * normal path goal already renders every target in that case.
+     */
+    public List<BlockPos> getPendingRenderTargets() {
+        return renderPendingTargets;
+    }
+
+    public List<BlockPos> getActiveRenderTargets() {
+        return renderActiveTargets;
     }
 
     /**
@@ -603,11 +810,13 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         // example a log found by the path executor or a nearby scan before the flood fill saw it)
         // must not make the rest of the current vein disappear.
         roundMined.add(broken);
+        walkTargets.remove(broken);
         veinRemaining.remove(broken);
         veinRemaining.addAll(veinAround(broken));
         veinRemaining.addAll(nearby);
         if (veinRemaining.isEmpty()) {
             veinActive = false;
+            walkTargets.clear();
             approach = MiningApproach.AUTO;
             beginCollect(now);
         }
@@ -787,12 +996,15 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             Set<BlockPos> nearby = new HashSet<>();
             while (left.hasNext()) {
                 BlockPos pos = left.next();
+                if (!baritone.bsi.worldContainsLoadedChunk(pos.getX(), pos.getZ())) {
+                    continue;
+                }
                 BlockState state = baritone.bsi.get0(pos);
                 if (state.isAir()) {
                     left.remove();
                     roundMined.add(pos);
                     nearby.addAll(rescanAround(pos));
-                } else if (blacklist.contains(pos) || !filter.has(state)) {
+                } else if (!targetStillValid(pos)) {
                     // This block can no longer be mined (blacklisted, or replaced by something
                     // else). Do not let it keep the round open forever.
                     left.remove();
@@ -803,6 +1015,8 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             }
             if (veinRemaining.isEmpty()) {
                 veinActive = false;
+                walkTargets.clear();
+                approach = MiningApproach.AUTO;
                 beginCollect(now);
             }
         }
@@ -833,18 +1047,13 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
 
         boolean legit = Baritone.settings().legitMine.value;
-        for (BlockPos pos : new ArrayList<>(localTargets)) {
-            if (blacklist.contains(pos) || (baritone.bsi.worldContainsLoadedChunk(pos.getX(), pos.getZ())
-                    && !filter.has(baritone.bsi.get0(pos)))) {
-                localTargets.remove(pos);
-            }
+        List<BlockPos> locs = collectTargets();
+        List<BlockPos> goalLocs;
+        if (approach == MiningApproach.WALK && !walkTargets.isEmpty()) {
+            goalLocs = new ArrayList<>(walkTargets);
+        } else {
+            goalLocs = veinActive ? new ArrayList<>(veinRemaining) : locs;
         }
-        List<BlockPos> locs = new ArrayList<>(knownOreLocations);
-        locs.addAll(localTargets);
-        if (Baritone.settings().seedOrePrediction.value != SeedOrePrediction.OFF) {
-            locs.addAll(seedTargets);
-        }
-        List<BlockPos> goalLocs = veinActive ? new ArrayList<>(veinRemaining) : locs;
         if (!goalLocs.isEmpty()) {
             CalculationContext context = new CalculationContext(baritone);
             List<BlockPos> allLocs = prune(context, new ArrayList<>(locs), filter, Baritone.settings().mineMaxOreLocationsCount.value, blacklist, droppedTargets(), seedTargets);
@@ -1057,6 +1266,22 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             )); // maxSearchRadius is NOT sq
         }
 
+        // The chunk scanner applies its cap per chunk. A nearby cluster in the next chunk can
+        // still lose to a dense layer of deep ores in the player's own chunk, so check the local
+        // neighbourhood directly before sorting and pruning.
+        int nearbyRadius = Baritone.settings().mineNearbySearchRadius.value;
+        if (nearbyRadius > 0) {
+            BlockPos feet = ctx.getBaritone().getPlayerContext().playerFeet();
+            for (BlockPos pos : BlockPos.betweenClosed(
+                    feet.offset(-nearbyRadius, -nearbyRadius, -nearbyRadius),
+                    feet.offset(nearbyRadius, nearbyRadius, nearbyRadius))) {
+                if (ctx.bsi.worldContainsLoadedChunk(pos.getX(), pos.getZ())
+                        && filter.has(ctx.bsi.get0(pos))) {
+                    locs.add(pos.immutable());
+                }
+            }
+        }
+
         locs.addAll(alreadyKnown);
 
         return prune(ctx, locs, filter, max, blacklist, dropped, Collections.emptyList());
@@ -1116,22 +1341,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                 // remove any that are within loaded chunks that aren't actually what we want
                 .filter(pos -> !ctx.bsi.worldContainsLoadedChunk(pos.getX(), pos.getZ()) || filter.has(ctx.get(pos.getX(), pos.getY(), pos.getZ())) || dropped.contains(pos) || keep.contains(pos))
 
-                // remove any that are implausible to mine (encased in bedrock, or touching lava)
-                .filter(pos -> MineProcess.plausibleToBreak(ctx, pos))
-
-                .filter(pos -> {
-                    if (Baritone.settings().allowOnlyExposedOres.value) {
-                        return isNextToAir(ctx, pos);
-                    } else {
-                        return true;
-                    }
-                })
-
-                .filter(pos -> pos.getY() >= Baritone.settings().minYLevelWhileMining.value + ctx.world.dimensionType().minY())
-
-                .filter(pos -> pos.getY() <= Baritone.settings().maxYLevelWhileMining.value)
-
-                .filter(pos -> !blacklist.contains(pos))
+                .filter(pos -> eligible(ctx, pos, blacklist))
 
                 .sorted(Comparator.comparingDouble(ctx.getBaritone().getPlayerContext().player().blockPosition()::distSqr))
                 .collect(Collectors.toList());
@@ -1140,6 +1350,14 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             return locs.subList(0, max);
         }
         return locs;
+    }
+
+    private static boolean eligible(CalculationContext ctx, BlockPos pos, List<BlockPos> blacklist) {
+        return pos.getY() >= Baritone.settings().minYLevelWhileMining.value + ctx.world.dimensionType().minY()
+                && pos.getY() <= Baritone.settings().maxYLevelWhileMining.value
+                && !blacklist.contains(pos)
+                && MineProcess.plausibleToBreak(ctx, pos)
+                && (!Baritone.settings().allowOnlyExposedOres.value || isNextToAir(ctx, pos));
     }
 
     public static boolean isNextToAir(CalculationContext ctx, BlockPos pos) {
@@ -1190,6 +1408,9 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         this.veinRemaining.clear();
         this.veinActive = false;
         this.approach = MiningApproach.AUTO;
+        this.walkTargets.clear();
+        this.renderActiveTargets = List.of();
+        this.renderPendingTargets = List.of();
         this.collectingDrops = false;
         this.ignoreCalcFailureUntil = 0;
         this.lastDropPositions.clear();

@@ -755,6 +755,17 @@ public final class Settings {
     public final Setting<Boolean> renderGoalXZBeacon = new Setting<>(false);
 
     /**
+     * Render pending target clusters while another cluster is being mined, so the other targets
+     * do not simply disappear from view.
+     */
+    public final Setting<Boolean> renderMineTargets = new Setting<>(true);
+
+    /**
+     * Ignore depth when rendering pending mining target clusters.
+     */
+    public final Setting<Boolean> renderMineTargetsIgnoreDepth = new Setting<>(true);
+
+    /**
      * Ignore depth when rendering the selection boxes (to break, to place, to walk into)
      */
     public final Setting<Boolean> renderSelectionBoxesIgnoreDepth = new Setting<>(true);
@@ -1013,6 +1024,14 @@ public final class Settings {
      * limited by {@link #maxCachedWorldScanCount}.
      */
     public final Setting<Integer> mineMaxOreLocationsCount = new Setting<>(64);
+
+    /**
+     * Always check this many blocks around the player for mining targets before relying on the
+     * capped chunk scan. A nearby cluster may live in the next chunk while the player's own chunk
+     * is full of deeper ores; without this it can be pushed out of the target list entirely.
+     * Set to 0 to disable.
+     */
+    public final Setting<Integer> mineNearbySearchRadius = new Setting<>(8);
 
     /**
      * Sets the minimum y level whilst mining - set to 0 to turn off.
@@ -1449,6 +1468,11 @@ public final class Settings {
      * The color of the goal box
      */
     public final Setting<Color> colorGoalBox = new Setting<>(Color.GREEN);
+
+    /**
+     * The color of mining targets in clusters that are waiting to be mined.
+     */
+    public final Setting<Color> colorMineTargetsPending = new Setting<>(Color.CYAN);
 
     /**
      * The color of the goal box when it's inverted

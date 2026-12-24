@@ -29,10 +29,14 @@ import baritone.api.utils.BlockOptionalMeta;
 import baritone.api.utils.BlockOptionalMetaLookup;
 
 import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.Identifier;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.stream.Stream;
 
 public class MineCommand extends Command {
@@ -67,12 +71,36 @@ public class MineCommand extends Command {
         }
         if (args.hasAny() && args.peekString().startsWith("#")) {
             String prefix = args.peekString();
-            return BuiltInRegistries.BLOCK.getTags()
-                    .map(named -> "#" + named.key().location())
-                    .filter(tag -> tag.startsWith(prefix))
-                    .sorted();
+            return completeTagSelectors(prefix, BuiltInRegistries.BLOCK.getTags()
+                    .map(named -> "#" + named.key().location()));
         }
         return args.tabCompleteDatatype(ForBlockOptionalMeta.INSTANCE);
+    }
+
+    /**
+     * Complete tag selectors while also offering the namespace itself. Typing {@code #mine}
+     * therefore shows {@code #minecraft:} even before the full tag name is known, and typing
+     * {@code #minecraft:} shows the matching tags.
+     */
+    static Stream<String> completeTagSelectors(String prefix, Stream<String> boundTags) {
+        String lower = prefix.toLowerCase(Locale.US);
+        Set<String> candidates = new LinkedHashSet<>();
+        boundTags.forEach(tag -> {
+            String normalized = tag.startsWith("#") ? tag : "#" + tag;
+            candidates.add(normalized);
+            int colon = normalized.indexOf(':');
+            if (colon > 0) {
+                candidates.add(normalized.substring(0, colon + 1));
+            }
+        });
+        // Some registries only bind tags after a resource reload. The namespace is still known
+        // from the block ids themselves, so keep the useful first half of the completion.
+        for (Identifier id : BuiltInRegistries.BLOCK.keySet()) {
+            candidates.add("#" + id.getNamespace() + ":");
+        }
+        return candidates.stream()
+                .filter(candidate -> candidate.startsWith(lower) && candidate.length() > prefix.length())
+                .sorted();
     }
 
     @Override

@@ -25,6 +25,7 @@ import baritone.api.utils.IPlayerContext;
 import baritone.api.utils.interfaces.IGoalRenderPos;
 import baritone.behavior.PathingBehavior;
 import baritone.pathing.path.PathExecutor;
+import baritone.process.MineProcess;
 import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.PoseStack;
 import com.mojang.math.Axis;
@@ -91,6 +92,19 @@ public final class PathRenderer implements IRenderer {
 
         if (goal != null && settings.renderGoal.value) {
             drawGoal(event.getModelViewStack(), ctx, goal, partialTicks, settings.colorGoalBox.value);
+        }
+        MineProcess mine = behavior.baritone.getMineProcess();
+        if (settings.renderMineTargets.value && mine != null) {
+            List<BlockPos> active = mine.getActiveRenderTargets();
+            if (!active.isEmpty()) {
+                drawManySelectionBoxes(event.getModelViewStack(), ctx.player(), active,
+                        settings.colorGoalBox.value, settings.renderMineTargetsIgnoreDepth.value);
+            }
+            List<BlockPos> pending = mine.getPendingRenderTargets();
+            if (!pending.isEmpty()) {
+                drawManySelectionBoxes(event.getModelViewStack(), ctx.player(), pending,
+                        settings.colorMineTargetsPending.value, settings.renderMineTargetsIgnoreDepth.value);
+            }
         }
 
         if (!settings.renderPath.value) {
@@ -208,6 +222,10 @@ public final class PathRenderer implements IRenderer {
     }
 
     public static void drawManySelectionBoxes(PoseStack stack, Entity player, Collection<BlockPos> positions, Color color) {
+        drawManySelectionBoxes(stack, player, positions, color, settings.renderSelectionBoxesIgnoreDepth.value);
+    }
+
+    public static void drawManySelectionBoxes(PoseStack stack, Entity player, Collection<BlockPos> positions, Color color, boolean ignoreDepth) {
         if (positions.isEmpty()) {
             return;
         }
@@ -224,7 +242,7 @@ public final class PathRenderer implements IRenderer {
             IRenderer.emitAABB(bufferBuilder, stack, toDraw, .002D, settings.pathRenderLineWidthPixels.value);
         });
 
-        IRenderer.endLines(bufferBuilder, settings.renderSelectionBoxesIgnoreDepth.value);
+        IRenderer.endLines(bufferBuilder, ignoreDepth);
     }
 
     public static void drawGoal(PoseStack stack, IPlayerContext ctx, Goal goal, float partialTicks, Color color) {
