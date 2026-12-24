@@ -211,10 +211,12 @@ public class ToolSet {
                 // spear win a restriction and then fail to mine the block.
                 continue;
             }
-            if (!itemStack.isEmpty()
-                    && itemStack.get(DataComponents.TOOL) == null
-                    && !(itemStack.getItem() instanceof ShearsItem)) {
-                // Not a block-breaking tool. The empty hand is still a valid candidate.
+            boolean toolLike = itemStack.isEmpty()
+                    || itemStack.get(DataComponents.TOOL) != null
+                    || itemStack.getItem() instanceof ShearsItem;
+            if (!toolLike && itemStack.getMaxDamage() > 0) {
+                // A durable item that is not a mining tool is not an acceptable hand substitute:
+                // it would only waste durability. Any non-durable item is hand-equivalent.
                 continue;
             }
             if (Baritone.settings().itemSaver.value
@@ -224,18 +226,18 @@ public class ToolSet {
             }
             double speed = calculateSpeedVsBlock(itemStack, blockState);
             if (speed < 0) continue;
-            boolean harvest = itemStack.isEmpty()
+            boolean harvest = itemStack.isEmpty() || !toolLike
                     ? !blockState.requiresCorrectToolForDrops()
                     : itemStack.isCorrectToolForDrops(blockState);
             Tool tool = itemStack.get(DataComponents.TOOL);
-            int damagePerBlock = itemStack.isEmpty() ? 0 : tool == null ? 1 : tool.damagePerBlock();
+            int damagePerBlock = itemStack.isEmpty() || !toolLike ? 0 : tool == null ? 1 : tool.damagePerBlock();
             int unbreaking = getEnchantmentLevel(itemStack, Enchantments.UNBREAKING);
             double durabilityCost = damagePerBlock / (1.0 + unbreaking);
             candidates.add(new Candidate(
                     i,
                     speed,
                     harvest,
-                    getMaterialCost(itemStack),
+                    itemStack.isEmpty() || !toolLike ? -1 : getMaterialCost(itemStack),
                     durabilityCost,
                     hasSilkTouch(itemStack),
                     hasMending(itemStack)

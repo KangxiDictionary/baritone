@@ -28,6 +28,7 @@ import baritone.utils.accessor.IPlayerControllerMP;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
+import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -148,7 +149,7 @@ public final class BlockAim {
             rotations.add(RotationUtils.calcRotationFromVec3d(ctx.playerHead(),
                     new Vec3(block.getX() + 0.5, block.getY() + 0.5, block.getZ() + 0.5),
                     ctx.playerRotations()));
-            RotationUtils.reachable(ctx, block, reach).ifPresent(rotations::add);
+            RotationUtils.reachableForAiming(ctx, block, reach).ifPresent(rotations::add);
             for (Rotation rotation : rotations) {
                 List<BlockPos> hits = targetsOnRay(ctx, rotation, reach, targets);
                 if (hits.isEmpty()) {
@@ -206,6 +207,7 @@ public final class BlockAim {
     private static List<BlockPos> targetsOnRay(IPlayerContext ctx, Rotation rotation, double reach, Set<BlockPos> targets) {
         Vec3 eye = ctx.playerHead();
         Vec3 direction = RotationUtils.calcLookDirectionFromRotation(rotation);
+        Vec3 end = eye.add(direction.scale(reach));
         int x = (int) Math.floor(eye.x);
         int y = (int) Math.floor(eye.y);
         int z = (int) Math.floor(eye.z);
@@ -226,11 +228,13 @@ public final class BlockAim {
         while (distance <= reach) {
             BlockPos pos = new BlockPos(x, y, z);
             BlockState state = ctx.world().getBlockState(pos);
+            VoxelShape shape = state.getShape(ctx.world(), pos);
+            boolean intersects = !shape.isEmpty() && shape.clip(eye, end, pos) != null;
             if (targets.contains(pos)) {
-                if (!state.isAir()) {
+                if (!state.isAir() && (shape.isEmpty() || intersects)) {
                     hits.add(pos);
                 }
-            } else if (!state.isAir() && !state.getShape(ctx.world(), pos).isEmpty()) {
+            } else if (intersects) {
                 break;
             }
             double next = Math.min(maxX, Math.min(maxY, maxZ));

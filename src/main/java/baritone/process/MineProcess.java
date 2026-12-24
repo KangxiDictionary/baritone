@@ -302,8 +302,29 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (close.size() > 32) {
             close = new ArrayList<>(close.subList(0, 32));
         }
-        return BlockAim.best(ctx, close, reach, BlockAim.defaultCost(), aimTarget,
+        Optional<BlockAim.Aim> aim = BlockAim.best(ctx, close, reach, BlockAim.defaultCost(), aimTarget,
                 BlockAim.TURN_HYSTERESIS);
+        if (aim.isPresent()) {
+            return aim;
+        }
+        // The ray sweep above is deliberately conservative about partial blocks such as slabs,
+        // signs and ladders. Fall back to vanilla line-of-sight reachability so a target that is
+        // genuinely visible straight above / beside the player is never rejected just because
+        // the sweep started inside a non-full shape.
+        BlockAim.Cost cost = BlockAim.defaultCost();
+        double bestCost = Double.POSITIVE_INFINITY;
+        for (BlockPos pos : close) {
+            Optional<Rotation> rotation = RotationUtils.reachableForAiming(ctx, pos, reach);
+            if (rotation.isEmpty()) {
+                continue;
+            }
+            double candidateCost = cost.cost(ctx, rotation.get());
+            if (candidateCost < bestCost) {
+                bestCost = candidateCost;
+                aim = Optional.of(new BlockAim.Aim(pos, rotation.get()));
+            }
+        }
+        return aim;
     }
 
     /**
