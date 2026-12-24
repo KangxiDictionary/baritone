@@ -155,6 +155,8 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private final Set<BlockPos> walkTargets = new HashSet<>();
     /** Feet position of the next planned round, or null when using the legacy target walk. */
     private BlockPos walkStand;
+    /** Planned stands that pathing failed to reach; do not pick them again in this cluster. */
+    private final Set<BlockPos> rejectedWalkStands = new HashSet<>();
     /** Targets assigned to the planned round at {@link #walkStand}. */
     private final Set<BlockPos> walkRoundTargets = new HashSet<>();
     /** Targets assigned to the current direct round while the player keeps standing still. */
@@ -220,6 +222,15 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                 collectingDrops = false;
                 collectDeadline = 0;
                 collectQuietUntil = 0;
+            } else if (approach == MiningApproach.WALK && walkStand != null) {
+                // The failed path was to a planned stand, not to an ore. Reject that stand
+                // and replan instead of blaming and blacklisting a reachable target.
+                rejectedWalkStands.add(walkStand);
+                walkStand = null;
+                walkRoundTargets.clear();
+                plannedWalkRound = null;
+                directPlanSeedTick = -1;
+                approach = MiningApproach.AUTO;
             } else if (!knownOreLocations.isEmpty() && Baritone.settings().blacklistClosestOnFailure.value) {
                 logDirect("Unable to find any path to " + filter + ", blacklisting presumably unreachable closest instance...");
                 if (Baritone.settings().notificationOnMineFail.value) {
@@ -607,6 +618,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         walkTargets.clear();
         walkStand = null;
         walkRoundTargets.clear();
+        rejectedWalkStands.clear();
         directRoundTargets.clear();
         approach = MiningApproach.AUTO;
         veinActive = true;
@@ -832,10 +844,18 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (blacklist.contains(feet)) {
             return false;
         }
+        if (rejectedWalkStands.contains(feet)) {
+            return false;
+        }
         if (!baritone.bsi.worldContainsLoadedChunk(feet.getX(), feet.getZ())) {
             return false;
         }
         if (!passableForStanding(feet) || !passableForStanding(feet.above())) {
+            return false;
+        }
+        // Never plan a stand on top of a block we are about to mine: after the trunk below is
+        // gone that stand is floating and the pathfinder has no way to reach it.
+        if (veinRemaining.contains(feet.below())) {
             return false;
         }
         BlockState below = ctx.world().getBlockState(feet.below());
@@ -923,6 +943,10 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
         if (remaining.isEmpty()) {
             return true;
+        }
+        if (remaining.size() == all.size()) {
+            // Nothing at all is reachable from the current stand; walking is the only option.
+            return false;
         }
 
         double travelRemaining = walkTicks(remaining, reach);
@@ -1757,6 +1781,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         this.walkTargets.clear();
         this.walkStand = null;
         this.walkRoundTargets.clear();
+        this.rejectedWalkStands.clear();
         this.directRoundTargets.clear();
         this.plannedDirectTargets = null;
         this.plannedWalkRound = null;
