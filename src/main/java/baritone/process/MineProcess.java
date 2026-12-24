@@ -1302,7 +1302,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             Set<BlockPos> nearby = rescanAround(broken);
             onTargetBroken(broken, nearby, now);
         }
-        BlockPos selected = ctx.getSelectedBlock().orElse(null);
+        BlockPos selected = BlockAim.selectedBlock(ctx).orElse(null);
         if (selected != null && isMiningTarget(selected)) {
             breakingOre = selected;
             copy.put(selected, now + Baritone.settings().mineDropLoiterDurationMSThanksLouca.value);

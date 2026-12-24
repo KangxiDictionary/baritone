@@ -189,6 +189,18 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
         return this.processor.peekRotation(smoothed);
     }
 
+    /**
+     * The rotation the player is about to display for the target requested this tick. This is the
+     * same value PRE will apply to the player, so aim checks, the hit ray trace and the click
+     * handler all use one rotation instead of one of them falling back to last tick's pick.
+     */
+    public Optional<Rotation> previewTargetRotation() {
+        if (this.target == null || this.target.mode == Target.Mode.NONE) {
+            return Optional.empty();
+        }
+        return Optional.of(this.previewRotation(this.target.rotation));
+    }
+
     @Override
     public void onPlayerRotationMove(RotationMoveEvent event) {
         if (this.target != null && this.target.mode != Target.Mode.NONE) {

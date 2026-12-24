@@ -363,6 +363,29 @@ public final class BlockAim {
                 && ((BlockHitResult) hit).getBlockPos().equals(aim.pos());
     }
 
+    /**
+     * The block the player will actually hit this tick. Uses the same previewed smooth rotation
+     * that {@link #isAimedAt} uses, instead of the client's cached hit result from the previous
+     * pick.
+     */
+    public static HitResult rayTrace(IPlayerContext ctx) {
+        Rotation rotation = ctx.playerRotations();
+        IBaritone baritone = BaritoneAPI.getProvider().getBaritoneForPlayer(ctx.player());
+        if (baritone != null && baritone.getLookBehavior() instanceof LookBehavior look) {
+            rotation = look.previewTargetRotation().orElse(rotation);
+        }
+        return RayTraceUtils.rayTraceTowards(ctx.player(), rotation,
+                ctx.playerController().getBlockReachDistance());
+    }
+
+    public static Optional<BlockPos> selectedBlock(IPlayerContext ctx) {
+        HitResult hit = rayTrace(ctx);
+        if (hit != null && hit.getType() == HitResult.Type.BLOCK) {
+            return Optional.of(((BlockHitResult) hit).getBlockPos());
+        }
+        return Optional.empty();
+    }
+
     public static double turnCost(Rotation from, Rotation to) {
         float yaw = Math.abs(Rotation.normalizeYaw(to.getYaw() - from.getYaw()));
         float pitch = Math.abs(to.getPitch() - from.getPitch());

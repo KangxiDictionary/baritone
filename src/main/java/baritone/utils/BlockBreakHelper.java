@@ -45,7 +45,7 @@ public final class BlockBreakHelper {
     }
 
     public void tick(boolean isLeftClick) {
-        HitResult trace = ctx.objectMouseOver();
+        HitResult trace = BlockAim.rayTrace(ctx);
         boolean isBlockTrace = trace != null && trace.getType() == HitResult.Type.BLOCK;
 
         if (isLeftClick && isBlockTrace) {
