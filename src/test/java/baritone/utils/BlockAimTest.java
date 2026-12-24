@@ -18,12 +18,31 @@
 package baritone.utils;
 
 import baritone.api.utils.Rotation;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.world.level.BlockGetter;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.FluidState;
+import net.minecraft.world.phys.Vec3;
 import org.junit.Test;
+
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 
 public class BlockAimTest {
+
+    static {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
 
     @Test
     public void turnCostWrapsYaw() {
@@ -36,5 +55,46 @@ public class BlockAimTest {
         assertTrue(BlockAim.turnCost(new Rotation(0, 0), new Rotation(0, 30)) > 0);
         assertEquals(BlockAim.turnCost(new Rotation(0, 0), new Rotation(0, 30)),
                 BlockAim.turnCost(new Rotation(0, 0), new Rotation(0, -30)), 1e-6);
+    }
+
+    @Test
+    public void viewPlanCoversEveryTargetOnOneRay() {
+        Map<BlockPos, BlockState> states = new HashMap<>();
+        BlockPos first = new BlockPos(0, 1, 1);
+        BlockPos second = new BlockPos(0, 1, 2);
+        states.put(first, Blocks.STONE.defaultBlockState());
+        states.put(second, Blocks.STONE.defaultBlockState());
+        BlockGetter world = new BlockGetter() {
+            @Override
+            public BlockEntity getBlockEntity(BlockPos pos) {
+                return null;
+            }
+
+            @Override
+            public BlockState getBlockState(BlockPos pos) {
+                return states.getOrDefault(pos, Blocks.AIR.defaultBlockState());
+            }
+
+            @Override
+            public FluidState getFluidState(BlockPos pos) {
+                return getBlockState(pos).getFluidState();
+            }
+
+            @Override
+            public int getMinY() {
+                return -64;
+            }
+
+            @Override
+            public int getHeight() {
+                return 384;
+            }
+        };
+        Optional<BlockAim.Aim> aim = BlockAim.plan(
+                new BlockAim.View(new Vec3(0.5, 1.5, 0.5), new Rotation(0, 0), world),
+                List.of(first, second), 6);
+        assertTrue(aim.isPresent());
+        assertEquals(2, aim.get().targets().size());
+        assertEquals(first, aim.get().pos());
     }
 }

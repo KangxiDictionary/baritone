@@ -17,20 +17,24 @@
 
 package baritone.utils;
 
-import baritone.Baritone;
 import baritone.api.BaritoneAPI;
 import baritone.api.IBaritone;
 import baritone.api.utils.IPlayerContext;
+import baritone.api.utils.RayTraceUtils;
 import baritone.api.utils.Rotation;
 import baritone.api.utils.RotationUtils;
 import baritone.behavior.LookBehavior;
 import baritone.utils.accessor.IPlayerControllerMP;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraft.world.phys.shapes.VoxelShape;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
@@ -45,6 +49,14 @@ import java.util.Set;
  * touching the movement state machine.
  */
 public final class BlockAim {
+
+    /**
+     * An eye position, a reference rotation and the world used for planning from a hypothetical
+     * stand position. Keeping this explicit lets the cluster planner reuse the same ray-cover
+     * logic as the live miner instead of maintaining a second, divergent estimate.
+     */
+    public record View(Vec3 eye, Rotation rotation, BlockGetter world) {
+    }
 
     /**
      * A cheaper rotation must beat the current target by this much (in squared degrees) before
@@ -106,6 +118,40 @@ public final class BlockAim {
         return best(ctx, targets, reach, defaultCost(), null, 0, false);
     }
 
+    /**
+     * Planning variant for an arbitrary stand position. It only uses block-centre rotations and
+     * the same ray walk as live aiming, which is accurate enough for ordering rounds without
+     * running full per-block reachability for every hypothetical stand.
+     */
+    public static Optional<Aim> plan(View view, Collection<BlockPos> blocks, double reach) {
+        Set<BlockPos> targets = new LinkedHashSet<>(blocks);
+        Aim best = null;
+        int bestCount = -1;
+        double bestCost = Double.POSITIVE_INFINITY;
+        for (BlockPos block : targets) {
+            Vec3 center = new Vec3(block.getX() + 0.5, block.getY() + 0.5, block.getZ() + 0.5);
+            if (view.eye().distanceToSqr(center) > reach * reach) {
+                continue;
+            }
+            Rotation rotation = RotationUtils.calcRotationFromVec3d(view.eye(), center, view.rotation());
+            List<BlockPos> hits = targetsOnRay(view.eye(), view.world(), rotation, reach, targets);
+            if (hits.isEmpty()) {
+                continue;
+            }
+            int count = hits.size();
+            double cost = turnCost(view.rotation(), rotation);
+            if (count > bestCount || (count == bestCount
+                    && (cost < bestCost - COST_EPSILON
+                    || (Math.abs(cost - bestCost) <= COST_EPSILON
+                    && (best == null || better(view.eye(), block, best.pos())))))) {
+                best = new Aim(hits.get(0), rotation, List.copyOf(hits));
+                bestCount = count;
+                bestCost = cost;
+            }
+        }
+        return Optional.ofNullable(best);
+    }
+
     public static Optional<Aim> best(IPlayerContext ctx, Iterable<? extends BlockPos> blocks, double reach, Cost cost) {
         return best(ctx, blocks, reach, cost, null, 0);
     }
@@ -151,7 +197,7 @@ public final class BlockAim {
                     ctx.playerRotations()));
             RotationUtils.reachableForAiming(ctx, block, reach).ifPresent(rotations::add);
             for (Rotation rotation : rotations) {
-                List<BlockPos> hits = targetsOnRay(ctx, rotation, reach, targets);
+                List<BlockPos> hits = targetsOnRay(ctx.playerHead(), ctx.world(), rotation, reach, targets);
                 if (hits.isEmpty()) {
                     continue;
                 }
@@ -204,8 +250,7 @@ public final class BlockAim {
      * one breaks. A ray stops at the first non-candidate block, because that is what the client
      * would hit instead.
      */
-    private static List<BlockPos> targetsOnRay(IPlayerContext ctx, Rotation rotation, double reach, Set<BlockPos> targets) {
-        Vec3 eye = ctx.playerHead();
+    private static List<BlockPos> targetsOnRay(Vec3 eye, BlockGetter world, Rotation rotation, double reach, Set<BlockPos> targets) {
         Vec3 direction = RotationUtils.calcLookDirectionFromRotation(rotation);
         Vec3 end = eye.add(direction.scale(reach));
         int x = (int) Math.floor(eye.x);
@@ -227,8 +272,8 @@ public final class BlockAim {
         double distance = 0;
         while (distance <= reach) {
             BlockPos pos = new BlockPos(x, y, z);
-            BlockState state = ctx.world().getBlockState(pos);
-            VoxelShape shape = state.getShape(ctx.world(), pos);
+            BlockState state = world.getBlockState(pos);
+            VoxelShape shape = state.getShape(world, pos);
             boolean intersects = !shape.isEmpty() && shape.clip(eye, end, pos) != null;
             if (targets.contains(pos)) {
                 if (!state.isAir() && (shape.isEmpty() || intersects)) {
@@ -280,6 +325,20 @@ public final class BlockAim {
         return candidate.pos().asLong() < current.pos().asLong();
     }
 
+    private static boolean better(Vec3 eye, BlockPos candidate, BlockPos current) {
+        double candidateDistance = eye.distanceToSqr(
+                candidate.getX() + 0.5, candidate.getY() + 0.5, candidate.getZ() + 0.5);
+        double currentDistance = eye.distanceToSqr(
+                current.getX() + 0.5, current.getY() + 0.5, current.getZ() + 0.5);
+        if (candidateDistance < currentDistance - COST_EPSILON) {
+            return true;
+        }
+        if (candidateDistance > currentDistance + COST_EPSILON) {
+            return false;
+        }
+        return candidate.asLong() < current.asLong();
+    }
+
     /**
      * The rotation the player is actually seeing. With smooth look enabled this is the average
      * currently shown by LookBehavior, not the last raw target the process asked for.
@@ -293,7 +352,15 @@ public final class BlockAim {
     }
 
     public static boolean isAimedAt(IPlayerContext ctx, Aim aim) {
-        return ctx.isLookingAt(aim.pos()) || ctx.playerRotations().isReallyCloseTo(aim.rotation());
+        Rotation rotation = aim.rotation();
+        IBaritone baritone = BaritoneAPI.getProvider().getBaritoneForPlayer(ctx.player());
+        if (baritone != null && baritone.getLookBehavior() instanceof LookBehavior look) {
+            rotation = look.previewRotation(aim.rotation());
+        }
+        HitResult hit = RayTraceUtils.rayTraceTowards(ctx.player(), rotation,
+                ctx.playerController().getBlockReachDistance());
+        return hit != null && hit.getType() == HitResult.Type.BLOCK
+                && ((BlockHitResult) hit).getBlockPos().equals(aim.pos());
     }
 
     public static double turnCost(Rotation from, Rotation to) {
@@ -308,18 +375,9 @@ public final class BlockAim {
     }
 
     private static Rotation referenceRotation(IPlayerContext ctx) {
-        Rotation fallback = ctx.playerRotations();
-        boolean smoothing = ctx.player().isFallFlying()
-                ? Baritone.settings().elytraSmoothLook.value
-                : Baritone.settings().smoothLook.value;
-        if (!smoothing) {
-            return fallback;
-        }
-        IBaritone baritone = BaritoneAPI.getProvider().getPrimaryBaritone();
-        if (baritone != null && baritone.getLookBehavior() instanceof LookBehavior look) {
-            return look.getSmoothedRotation(fallback);
-        }
-        return fallback;
+        // LookBehavior applies the smoothed rotation to the real player rotation, so this is
+        // exactly what the camera and hit ray trace use.
+        return ctx.playerRotations();
     }
 
     private static BlockPos activeBreak(IPlayerContext ctx) {

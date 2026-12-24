@@ -99,6 +99,14 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private static final double WALK_MARGIN_TICKS = 5.0;
     /** Above this, skip the greedy ray plan and keep the old "mine what is reachable" behaviour. */
     private static final int DIRECT_PLAN_MAX_TARGETS = 32;
+    /** At most this many rounds in a planned cluster route. */
+    private static final int MAX_PLAN_ROUNDS = 6;
+    /** Per-target stand candidates kept for planning. */
+    private static final int STANDS_PER_TARGET = 3;
+    /** Total candidate stands evaluated in one greedy round. */
+    private static final int MAX_STAND_CANDIDATES = 24;
+    /** Cap on greedy aim changes in a single planned round. */
+    private static final int MAX_AIMS_PER_ROUND = 32;
 
     /** The ore the crosshair was on last tick, watched to notice when it actually breaks. */
     private BlockPos breakingOre;
@@ -108,6 +116,10 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private int directPlanHash;
     private int directPlanSeedTick = -1;
     private long directPlanFeet = Long.MIN_VALUE;
+    /** First round of the currently cached plan, if it starts by mining right here. */
+    private Set<BlockPos> plannedDirectTargets;
+    /** First walking round of the currently cached plan, if it has one. */
+    private PlannedRound plannedWalkRound;
     /**
      * AUTO decides between DIRECT and WALK with {@link #chooseApproach}. Once WALK is chosen the
      * process keeps following the path until it is idle at its goal, so direct mining cannot
@@ -119,6 +131,21 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         DIRECT,
         WALK
     }
+    /**
+     * One planned stand-and-mine round. Targets are the blocks the planner expects to finish from
+     * this feet position; turn/mine ticks are the planner's cost estimate, not a runtime promise.
+     */
+    private record PlannedRound(BlockPos stand, Set<BlockPos> targets, Rotation endRotation,
+                                double travelTicks, double turnTicks, double mineTicks) {
+        double totalTicks() {
+            return travelTicks + turnTicks + mineTicks;
+        }
+    }
+    private record ClusterPlan(List<PlannedRound> rounds, double totalTicks, boolean complete) {
+    }
+    private record RoundChoice(PlannedRound directRound, PlannedRound walkRound) {
+    }
+    private RoundChoice lastRoundChoice;
     private MiningApproach approach = MiningApproach.AUTO;
     /**
      * Snapshot of the cluster blocks that actually need walking to. The walk goal must not
@@ -126,6 +153,12 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
      * as the player stands under one of them and the path stops before the rest is reached.
      */
     private final Set<BlockPos> walkTargets = new HashSet<>();
+    /** Feet position of the next planned round, or null when using the legacy target walk. */
+    private BlockPos walkStand;
+    /** Targets assigned to the planned round at {@link #walkStand}. */
+    private final Set<BlockPos> walkRoundTargets = new HashSet<>();
+    /** Targets assigned to the current direct round while the player keeps standing still. */
+    private final Set<BlockPos> directRoundTargets = new HashSet<>();
     private volatile List<BlockPos> renderActiveTargets = List.of();
     private volatile List<BlockPos> renderPendingTargets = List.of();
     private long collectQuietUntil;
@@ -226,24 +259,30 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                 return null;
             }
         }
-        List<BlockPos> directCandidates;
-        if (veinActive) {
-            // Finish the current vein before aiming at any other cluster.
-            directCandidates = new ArrayList<>(veinRemaining);
-        } else {
-            directCandidates = new ArrayList<>(curr);
-        }
         if (!veinActive) {
             ensureActiveCluster();
             if (veinActive) {
-                directCandidates = new ArrayList<>(veinRemaining);
                 updateRenderTargets();
             }
         }
         baritone.getInputOverrideHandler().clearAllKeys();
         if (approach == MiningApproach.WALK) {
-            walkTargets.removeIf(pos -> !targetStillValid(pos));
-            if (walkTargets.isEmpty()) {
+            if (walkStand != null) {
+                walkRoundTargets.removeIf(pos -> !targetStillValid(pos));
+                if (walkRoundTargets.isEmpty()) {
+                    approach = MiningApproach.AUTO;
+                    walkStand = null;
+                }
+            } else {
+                walkTargets.removeIf(pos -> !targetStillValid(pos));
+                if (walkTargets.isEmpty()) {
+                    approach = MiningApproach.AUTO;
+                }
+            }
+        }
+        if (approach == MiningApproach.DIRECT) {
+            directRoundTargets.removeIf(pos -> !targetStillValid(pos));
+            if (directRoundTargets.isEmpty() && veinActive && !veinRemaining.isEmpty()) {
                 approach = MiningApproach.AUTO;
             }
         }
@@ -254,23 +293,51 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             if (idle && walkGoal != null && walkGoal.isInGoal(ctx.playerFeet())) {
                 approach = MiningApproach.AUTO;
                 walkTargets.clear();
+                walkStand = null;
+                walkRoundTargets.clear();
             }
         }
+        RoundChoice choice = null;
         if (approach == MiningApproach.AUTO) {
             approach = veinActive ? chooseApproach(veinRemaining) : MiningApproach.DIRECT;
+            choice = lastRoundChoice;
             if (approach == MiningApproach.WALK) {
-                enterWalk(veinActive ? veinRemaining : List.of());
+                if (plannedWalkRound != null) {
+                    enterWalk(plannedWalkRound.stand(), plannedWalkRound.targets());
+                } else {
+                    enterWalk(veinActive ? veinRemaining : List.of());
+                }
             } else {
                 walkTargets.clear();
+                walkStand = null;
+                walkRoundTargets.clear();
+                directRoundTargets.clear();
+                if (plannedDirectTargets != null) {
+                    directRoundTargets.addAll(plannedDirectTargets);
+                } else if (veinActive) {
+                    directRoundTargets.addAll(veinRemaining);
+                }
             }
+        }
+        List<BlockPos> directCandidates;
+        if (veinActive) {
+            directCandidates = new ArrayList<>(directRoundTargets);
+        } else {
+            directCandidates = new ArrayList<>(curr);
         }
         Optional<BlockAim.Aim> direct = Optional.empty();
         if (approach == MiningApproach.DIRECT) {
             direct = pickReachableTarget(directCandidates);
             if (direct.isEmpty() && !directCandidates.isEmpty()) {
-                // Nothing left in the current cluster is in reach: commit to walking to it
-                // instead of switching back and forth between walking and aiming.
-                enterWalk(directCandidates);
+                // The live aim check disagreed with the plan (or a planned block is now hidden).
+                // Use the planned walk round when available; otherwise re-plan next tick.
+                if (choice != null && choice.walkRound() != null
+                        && !choice.walkRound().stand().equals(ctx.playerFeet())) {
+                    enterWalk(choice.walkRound().stand(), choice.walkRound().targets());
+                } else {
+                    approach = MiningApproach.AUTO;
+                    directRoundTargets.clear();
+                }
             }
         }
         aimTarget = direct.map(BlockAim.Aim::pos).orElse(null);
@@ -357,6 +424,8 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
      * stands under any one target, so the walk ends while other targets are still untouched.
      */
     private void enterWalk(Collection<BlockPos> targets) {
+        walkStand = null;
+        walkRoundTargets.clear();
         walkTargets.clear();
         if (filter != null) {
             double reach = ctx.playerController().getBlockReachDistance();
@@ -371,6 +440,22 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             }
         }
         approach = walkTargets.isEmpty() ? MiningApproach.DIRECT : MiningApproach.WALK;
+    }
+
+    /**
+     * Planned walking round: go to a specific feet position, then aim at the target subset that
+     * the planner assigned to that position. A later round is planned when the player arrives.
+     */
+    private void enterWalk(BlockPos stand, Collection<BlockPos> targets) {
+        walkTargets.clear();
+        walkRoundTargets.clear();
+        walkStand = stand;
+        for (BlockPos pos : targets) {
+            if (targetStillValid(pos)) {
+                walkRoundTargets.add(pos);
+            }
+        }
+        approach = walkRoundTargets.isEmpty() ? MiningApproach.AUTO : MiningApproach.WALK;
     }
 
     /**
@@ -520,6 +605,9 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         veinRemaining.addAll(best);
         roundMined.clear();
         walkTargets.clear();
+        walkStand = null;
+        walkRoundTargets.clear();
+        directRoundTargets.clear();
         approach = MiningApproach.AUTO;
         veinActive = true;
     }
@@ -537,34 +625,64 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     }
 
     /**
-     * Compare the whole vein, not a single block: turning and finishing everything that can be
-     * hit from here, versus walking to the part that cannot be hit from here first. The estimate
-     * is deliberately a heuristic (break time plus an angular turn estimate plus a walk-distance
-     * estimate), because running a full path search just to compare two options would cost more
-     * than the mining itself. It is cached briefly since it only changes when the cluster or the
-     * player's position changes.
+     * Plan the whole vein as greedy stand-and-mine rounds. Each round is scored by
+     * {@code (walking ticks + turning ticks) / mining benefit}, where mining ticks include the
+     * selected tool's real break time, turning ticks use angular distance at a modest aim speed
+     * (plus the smooth-look averaging delay), and walking ticks use a detoured distance/speed
+     * estimate. The direct-first plan (mine what this stand can hit, then walk) is compared with a
+     * walk-first plan, and the cheaper complete plan is kept. This is an estimate rather than a
+     * path search, because running a full pathfinder for every candidate stand would cost more
+     * than the mining itself. Buried or unplannable clusters fall back to the old comparison.
      */
     private MiningApproach chooseApproach(Set<BlockPos> targets) {
         if (targets.isEmpty()) {
+            plannedDirectTargets = null;
+            plannedWalkRound = null;
+            lastRoundChoice = null;
             return MiningApproach.DIRECT;
         }
         int hash = targets.hashCode();
         long feet = ctx.playerFeet().asLong();
-        if (directPlanSeedTick >= 0 && seedTick - directPlanSeedTick < 5
+        if (directPlanSeedTick >= 0 && seedTick - directPlanSeedTick < 20
                 && directPlanHash == hash && directPlanFeet == feet) {
             return directPlanResult ? MiningApproach.DIRECT : MiningApproach.WALK;
         }
         boolean result;
-        if (targets.size() > DIRECT_PLAN_MAX_TARGETS) {
+        plannedDirectTargets = null;
+        plannedWalkRound = null;
+        lastRoundChoice = null;
+        boolean canPlan = targets.size() <= DIRECT_PLAN_MAX_TARGETS;
+        if (canPlan) {
+            for (BlockPos pos : targets) {
+                if (!baritone.bsi.worldContainsLoadedChunk(pos.getX(), pos.getZ())) {
+                    canPlan = false;
+                    break;
+                }
+            }
+        }
+        if (canPlan) {
+            ClusterPlan directPlan = planCluster(targets, true);
+            ClusterPlan walkPlan = planCluster(targets, false);
+            if (directPlan.complete() && walkPlan.complete()) {
+                PlannedRound directRound = directPlan.rounds().isEmpty()
+                        || !directPlan.rounds().get(0).stand().equals(ctx.playerFeet())
+                        ? null : directPlan.rounds().get(0);
+                PlannedRound walkRound = walkPlan.rounds().isEmpty() ? null : walkPlan.rounds().get(0);
+                boolean chooseDirect = directRound != null
+                        && (walkPlan.rounds().isEmpty()
+                        || directPlan.totalTicks() <= walkPlan.totalTicks() + WALK_MARGIN_TICKS);
+                result = chooseDirect;
+                plannedDirectTargets = chooseDirect ? directRound.targets() : null;
+                plannedWalkRound = walkRound;
+                lastRoundChoice = new RoundChoice(directRound, walkRound);
+            } else {
+                // A cluster that is buried or partially unloaded is not plannable from stand
+                // positions alone; fall back to the reachable-vs-walk heuristic.
+                result = compareClusterPlans(targets);
+            }
+        } else {
             // Huge veins would make the greedy ray planning quadratic; at this size keep the old
             // behaviour and mine whatever the current position can reach.
-            double reach = ctx.playerController().getBlockReachDistance();
-            result = targets.stream().anyMatch(pos -> {
-                BlockState state = baritone.bsi.get0(pos);
-                return !state.isAir() && filter.has(state)
-                        && RotationUtils.reachable(ctx, pos, reach).isPresent();
-            });
-        } else {
             result = compareClusterPlans(targets);
         }
         directPlanSeedTick = seedTick;
@@ -572,6 +690,190 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         directPlanFeet = feet;
         directPlanResult = result;
         return result ? MiningApproach.DIRECT : MiningApproach.WALK;
+    }
+
+    private ClusterPlan planCluster(Set<BlockPos> targets, boolean allowCurrentRound) {
+        double reach = ctx.playerController().getBlockReachDistance();
+        CalculationContext context = new CalculationContext(baritone);
+        Set<BlockPos> remaining = new LinkedHashSet<>(targets);
+        List<PlannedRound> rounds = new ArrayList<>();
+        BlockPos position = ctx.playerFeet();
+        Rotation rotation = ctx.playerRotations();
+        double total = 0;
+        if (allowCurrentRound) {
+            PlannedRound round = evaluateRound(position, new BlockAim.View(ctx.playerHead(), rotation, ctx.world()),
+                    remaining, rotation, context, reach);
+            if (round != null && !round.targets().isEmpty()) {
+                rounds.add(round);
+                remaining.removeAll(round.targets());
+                rotation = round.endRotation();
+                total += round.totalTicks();
+            }
+        }
+        while (!remaining.isEmpty() && rounds.size() < MAX_PLAN_ROUNDS) {
+            PlannedRound best = null;
+            double bestScore = Double.POSITIVE_INFINITY;
+            double bestBenefit = -1;
+            for (BlockPos stand : candidateStands(remaining, position)) {
+                if (stand.equals(position)) {
+                    continue;
+                }
+                BlockAim.View view = viewAt(stand, rotation);
+                PlannedRound evaluated = evaluateRound(stand, view, remaining, rotation, context, reach);
+                if (evaluated == null || evaluated.targets().isEmpty()) {
+                    continue;
+                }
+                double travel = walkTicks(position, stand);
+                PlannedRound round = new PlannedRound(evaluated.stand(), evaluated.targets(),
+                        evaluated.endRotation(), travel, evaluated.turnTicks(), evaluated.mineTicks());
+                double benefit = round.mineTicks() > 1.0e-9 ? round.mineTicks() : round.targets().size();
+                // Mining time is constant across plans; minimize the walking plus turning
+                // overhead paid per unit of ore actually removed in this round.
+                double score = (travel + round.turnTicks()) / benefit;
+                if (score < bestScore - 1.0e-9
+                        || (Math.abs(score - bestScore) <= 1.0e-9 && benefit > bestBenefit)) {
+                    best = round;
+                    bestScore = score;
+                    bestBenefit = benefit;
+                }
+            }
+            if (best == null) {
+                break;
+            }
+            rounds.add(best);
+            remaining.removeAll(best.targets());
+            position = best.stand();
+            rotation = best.endRotation();
+            total += best.totalTicks();
+        }
+        return new ClusterPlan(rounds, total, remaining.isEmpty());
+    }
+
+    private PlannedRound evaluateRound(BlockPos stand, BlockAim.View view, Collection<BlockPos> targets,
+                                       Rotation startRotation, CalculationContext context, double reach) {
+        Set<BlockPos> remaining = new LinkedHashSet<>(targets);
+        Set<BlockPos> covered = new LinkedHashSet<>();
+        Rotation rotation = startRotation;
+        double turn = 0;
+        double mining = 0;
+        for (int i = 0; i < MAX_AIMS_PER_ROUND && !remaining.isEmpty(); i++) {
+            BlockAim.View aimView = new BlockAim.View(view.eye(), rotation, view.world());
+            Optional<BlockAim.Aim> aim = BlockAim.plan(aimView, remaining, reach);
+            if (aim.isEmpty()) {
+                break;
+            }
+            turn += plannedTurnTicks(rotation, aim.get().rotation());
+            for (BlockPos hit : aim.get().targets()) {
+                BlockState state = view.world().getBlockState(hit);
+                double speed = context.toolSet.getStrVsBlock(state);
+                if (speed > 0) {
+                    mining += 1.0 / speed + context.breakBlockAdditionalCost;
+                }
+                covered.add(hit);
+            }
+            if (!remaining.removeAll(aim.get().targets())) {
+                break;
+            }
+            rotation = aim.get().rotation();
+        }
+        if (covered.isEmpty()) {
+            return null;
+        }
+        return new PlannedRound(stand, Set.copyOf(covered), rotation, 0, turn, mining);
+    }
+
+    private List<BlockPos> candidateStands(Collection<BlockPos> targets, BlockPos from) {
+        Map<BlockPos, List<BlockPos>> perTarget = new LinkedHashMap<>();
+        Set<BlockPos> all = new LinkedHashSet<>();
+        for (BlockPos target : targets) {
+            List<BlockPos> candidates = new ArrayList<>();
+            addStandCandidate(candidates, target.below());
+            for (int dx = -1; dx <= 1; dx++) {
+                for (int dz = -1; dz <= 1; dz++) {
+                    if (dx == 0 && dz == 0) {
+                        continue;
+                    }
+                    addStandCandidate(candidates, target.offset(dx, -1, dz));
+                    addStandCandidate(candidates, target.offset(dx, 0, dz));
+                }
+            }
+            candidates.sort(Comparator.comparingDouble(pos -> distanceSq(from, pos)));
+            List<BlockPos> limited = candidates.size() > STANDS_PER_TARGET
+                    ? candidates.subList(0, STANDS_PER_TARGET) : candidates;
+            perTarget.put(target, limited);
+            all.addAll(limited);
+        }
+        Set<BlockPos> selected = new LinkedHashSet<>();
+        // Make sure each target has at least its nearest stand before spending the remaining
+        // candidate budget on positions that may cover several targets.
+        for (List<BlockPos> candidates : perTarget.values()) {
+            if (!candidates.isEmpty()) {
+                selected.add(candidates.get(0));
+            }
+        }
+        List<BlockPos> rest = new ArrayList<>(all);
+        rest.sort(Comparator.comparingDouble(pos -> distanceSq(from, pos)));
+        for (BlockPos pos : rest) {
+            if (selected.size() >= MAX_STAND_CANDIDATES) {
+                break;
+            }
+            selected.add(pos);
+        }
+        return new ArrayList<>(selected);
+    }
+
+    private void addStandCandidate(List<BlockPos> candidates, BlockPos pos) {
+        if (standable(pos) && !candidates.contains(pos)) {
+            candidates.add(pos);
+        }
+    }
+
+    private boolean standable(BlockPos feet) {
+        if (blacklist.contains(feet)) {
+            return false;
+        }
+        if (!baritone.bsi.worldContainsLoadedChunk(feet.getX(), feet.getZ())) {
+            return false;
+        }
+        if (!passableForStanding(feet) || !passableForStanding(feet.above())) {
+            return false;
+        }
+        BlockState below = ctx.world().getBlockState(feet.below());
+        return !below.getCollisionShape(ctx.world(), feet.below()).isEmpty();
+    }
+
+    private boolean passableForStanding(BlockPos pos) {
+        BlockState state = ctx.world().getBlockState(pos);
+        return state.getFluidState().isEmpty()
+                && state.getCollisionShape(ctx.world(), pos).isEmpty()
+                && !(state.getBlock() instanceof net.minecraft.world.level.block.BaseFireBlock);
+    }
+
+    private BlockAim.View viewAt(BlockPos stand, Rotation rotation) {
+        double eyeHeight = ctx.player().getEyeHeight();
+        return new BlockAim.View(new Vec3(stand.getX() + 0.5, stand.getY() + eyeHeight, stand.getZ() + 0.5),
+                rotation, ctx.world());
+    }
+
+    private double plannedTurnTicks(Rotation from, Rotation to) {
+        double ticks = BlockAim.turnTicks(from, to);
+        if (!from.equals(to) && Baritone.settings().smoothLook.value) {
+            // Smooth look averages recent targets before the mouse-speed limit; a new target is
+            // consequently reached a little later than the plain angular estimate suggests.
+            ticks += Baritone.settings().smoothLookTicks.value / 2.0;
+        }
+        return ticks;
+    }
+
+    private static double distanceSq(BlockPos a, BlockPos b) {
+        double dx = a.getX() - b.getX();
+        double dy = a.getY() - b.getY();
+        double dz = a.getZ() - b.getZ();
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    private static double walkTicks(BlockPos from, BlockPos to) {
+        return Math.sqrt(distanceSq(from, to)) / WALK_BLOCKS_PER_TICK * WALK_DETOUR_FACTOR;
     }
 
     private boolean compareClusterPlans(Set<BlockPos> targets) {
@@ -813,12 +1115,28 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         // must not make the rest of the current vein disappear.
         roundMined.add(broken);
         walkTargets.remove(broken);
+        walkRoundTargets.remove(broken);
+        directRoundTargets.remove(broken);
         veinRemaining.remove(broken);
         veinRemaining.addAll(veinAround(broken));
         veinRemaining.addAll(nearby);
+        if (approach == MiningApproach.DIRECT && directRoundTargets.isEmpty()) {
+            approach = MiningApproach.AUTO;
+        }
+        if (approach == MiningApproach.WALK) {
+            if (walkStand != null && walkRoundTargets.isEmpty()) {
+                approach = MiningApproach.AUTO;
+                walkStand = null;
+            } else if (walkStand == null && walkTargets.isEmpty()) {
+                approach = MiningApproach.AUTO;
+            }
+        }
         if (veinRemaining.isEmpty()) {
             veinActive = false;
             walkTargets.clear();
+            walkStand = null;
+            walkRoundTargets.clear();
+            directRoundTargets.clear();
             approach = MiningApproach.AUTO;
             beginCollect(now);
         }
@@ -1006,18 +1324,38 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                     left.remove();
                     roundMined.add(pos);
                     nearby.addAll(rescanAround(pos));
+                    directRoundTargets.remove(pos);
+                    walkRoundTargets.remove(pos);
+                    walkTargets.remove(pos);
                 } else if (!targetStillValid(pos)) {
                     // This block can no longer be mined (blacklisted, or replaced by something
                     // else). Do not let it keep the round open forever.
                     left.remove();
+                    directRoundTargets.remove(pos);
+                    walkRoundTargets.remove(pos);
+                    walkTargets.remove(pos);
                 }
             }
             if (!nearby.isEmpty()) {
                 veinRemaining.addAll(nearby);
             }
+            if (approach == MiningApproach.DIRECT && directRoundTargets.isEmpty()) {
+                approach = MiningApproach.AUTO;
+            }
+            if (approach == MiningApproach.WALK) {
+                if (walkStand != null && walkRoundTargets.isEmpty()) {
+                    approach = MiningApproach.AUTO;
+                    walkStand = null;
+                } else if (walkStand == null && walkTargets.isEmpty()) {
+                    approach = MiningApproach.AUTO;
+                }
+            }
             if (veinRemaining.isEmpty()) {
                 veinActive = false;
                 walkTargets.clear();
+                walkStand = null;
+                walkRoundTargets.clear();
+                directRoundTargets.clear();
                 approach = MiningApproach.AUTO;
                 beginCollect(now);
             }
@@ -1049,10 +1387,16 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         }
 
         boolean legit = Baritone.settings().legitMine.value;
+        if (approach == MiningApproach.WALK && walkStand != null) {
+            return new PathingCommand(new GoalBlock(walkStand),
+                    legit ? PathingCommandType.FORCE_REVALIDATE_GOAL_AND_PATH : PathingCommandType.REVALIDATE_GOAL_AND_PATH);
+        }
         List<BlockPos> locs = collectTargets();
         List<BlockPos> goalLocs;
         if (approach == MiningApproach.WALK && !walkTargets.isEmpty()) {
             goalLocs = new ArrayList<>(walkTargets);
+        } else if (approach == MiningApproach.DIRECT && veinActive && !directRoundTargets.isEmpty()) {
+            goalLocs = new ArrayList<>(directRoundTargets);
         } else {
             goalLocs = veinActive ? new ArrayList<>(veinRemaining) : locs;
         }
@@ -1411,6 +1755,13 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         this.veinActive = false;
         this.approach = MiningApproach.AUTO;
         this.walkTargets.clear();
+        this.walkStand = null;
+        this.walkRoundTargets.clear();
+        this.directRoundTargets.clear();
+        this.plannedDirectTargets = null;
+        this.plannedWalkRound = null;
+        this.lastRoundChoice = null;
+        this.directPlanSeedTick = -1;
         this.renderActiveTargets = List.of();
         this.renderPendingTargets = List.of();
         this.collectingDrops = false;

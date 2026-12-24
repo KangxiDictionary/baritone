@@ -51,6 +51,12 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
      */
     private Rotation prevRotation;
 
+    /**
+     * The rotation applied to the player for the current tick. Client camera, hit ray trace and
+     * server packet all use this one value while smooth look is active.
+     */
+    private Rotation appliedRotation;
+
     private final AimProcessor processor;
 
     private final Deque<Float> smoothYawBuffer;
@@ -84,6 +90,7 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
     public void onPlayerUpdate(PlayerUpdateEvent event) {
 
         if (this.target == null) {
+            this.appliedRotation = null;
             return;
         }
 
@@ -91,11 +98,22 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
             case PRE: {
                 if (this.target.mode == Target.Mode.NONE) {
                     // Just return for PRE, we still want to set target to null on POST
+                    this.smoothYawBuffer.clear();
+                    this.smoothPitchBuffer.clear();
                     return;
                 }
 
                 this.prevRotation = new Rotation(ctx.player().getYRot(), ctx.player().getXRot());
-                final Rotation actual = this.processor.peekRotation(this.target.rotation);
+                Rotation desired = this.target.rotation;
+                if (shouldSmooth()) {
+                    desired = this.averagedTarget(desired);
+                    this.rememberTarget(this.target.rotation);
+                } else {
+                    this.smoothYawBuffer.clear();
+                    this.smoothPitchBuffer.clear();
+                }
+                final Rotation actual = this.processor.peekRotation(desired);
+                this.appliedRotation = actual;
                 ctx.player().setYRot(actual.getYaw());
                 ctx.player().setXRot(actual.getPitch());
                 break;
@@ -106,23 +124,11 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
                     if (this.target.mode == Target.Mode.SERVER) {
                         ctx.player().setYRot(this.prevRotation.getYaw());
                         ctx.player().setXRot(this.prevRotation.getPitch());
-                    } else if (ctx.player().isFallFlying() ? Baritone.settings().elytraSmoothLook.value : Baritone.settings().smoothLook.value) {
-                        this.smoothYawBuffer.addLast(this.target.rotation.getYaw());
-                        while (this.smoothYawBuffer.size() > Baritone.settings().smoothLookTicks.value) {
-                            this.smoothYawBuffer.removeFirst();
-                        }
-                        this.smoothPitchBuffer.addLast(this.target.rotation.getPitch());
-                        while (this.smoothPitchBuffer.size() > Baritone.settings().smoothLookTicks.value) {
-                            this.smoothPitchBuffer.removeFirst();
-                        }
-                        ctx.player().setYRot((float) this.smoothYawBuffer.stream().mapToDouble(d -> d).average().orElse(this.prevRotation.getYaw()));
-                        ctx.player().setXRot((float) this.smoothPitchBuffer.stream().mapToDouble(d -> d).average().orElse(this.prevRotation.getPitch()));
                     }
-                    //ctx.player().xRotO = prevRotation.getPitch();
-                    //ctx.player().yRotO = prevRotation.getYaw();
                     this.prevRotation = null;
                 }
                 // The target is done being used for this game tick, so it can be invalidated
+                this.appliedRotation = null;
                 this.target = null;
                 break;
             }
@@ -147,13 +153,16 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
     public void onWorldEvent(WorldEvent event) {
         this.serverRotation = null;
         this.target = null;
+        this.appliedRotation = null;
         this.smoothYawBuffer.clear();
         this.smoothPitchBuffer.clear();
     }
 
     public void pig() {
-        if (this.target != null) {
-            final Rotation actual = this.processor.peekRotation(this.target.rotation);
+        if (this.target != null && this.target.mode != Target.Mode.NONE) {
+            final Rotation actual = this.appliedRotation != null
+                    ? this.appliedRotation
+                    : this.previewRotation(this.target.rotation);
             ctx.player().setYRot(actual.getYaw());
         }
     }
@@ -167,31 +176,74 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
     }
 
     /**
-     * The rotation the client is currently showing after smooth look averaging, or the fallback
-     * when no smoothed rotation has been recorded yet. This is the rotation a target selector
-     * should minimize visible movement from while smooth look is enabled.
+     * The rotation the player will have after this tick's smoothing and mouse-speed limit. Aim
+     * checks use this instead of the raw requested rotation, so a block is only clicked when the
+     * camera the player sees is actually pointed at it.
      */
-    public Rotation getSmoothedRotation(Rotation fallback) {
-        boolean smooth = ctx.player().isFallFlying()
-                ? Baritone.settings().elytraSmoothLook.value
-                : Baritone.settings().smoothLook.value;
-        if (!smooth || (this.smoothYawBuffer.isEmpty() && this.smoothPitchBuffer.isEmpty())) {
-            return fallback;
+    public Rotation previewRotation(Rotation desired) {
+        if (this.target != null && this.appliedRotation != null
+                && this.target.rotation.equals(desired)) {
+            return this.appliedRotation;
         }
-        float yaw = (float) this.smoothYawBuffer.stream().mapToDouble(d -> d)
-                .average().orElse(fallback.getYaw());
-        float pitch = (float) this.smoothPitchBuffer.stream().mapToDouble(d -> d)
-                .average().orElse(fallback.getPitch());
-        return new Rotation(yaw, pitch);
+        Rotation smoothed = shouldSmooth() ? this.averagedTarget(desired) : desired;
+        return this.processor.peekRotation(smoothed);
     }
 
     @Override
     public void onPlayerRotationMove(RotationMoveEvent event) {
-        if (this.target != null) {
-            final Rotation actual = this.processor.peekRotation(this.target.rotation);
+        if (this.target != null && this.target.mode != Target.Mode.NONE) {
+            final Rotation actual = this.appliedRotation != null
+                    ? this.appliedRotation
+                    : this.previewRotation(this.target.rotation);
             event.setYaw(actual.getYaw());
             event.setPitch(actual.getPitch());
         }
+    }
+
+    private boolean shouldSmooth() {
+        return ctx.player().isFallFlying()
+                ? Baritone.settings().elytraSmoothLook.value
+                : Baritone.settings().smoothLook.value;
+    }
+
+    private void rememberTarget(Rotation rotation) {
+        int ticks = Math.max(1, Baritone.settings().smoothLookTicks.value);
+        this.smoothYawBuffer.addLast(rotation.getYaw());
+        while (this.smoothYawBuffer.size() > ticks) {
+            this.smoothYawBuffer.removeFirst();
+        }
+        this.smoothPitchBuffer.addLast(rotation.getPitch());
+        while (this.smoothPitchBuffer.size() > ticks) {
+            this.smoothPitchBuffer.removeFirst();
+        }
+    }
+
+    /**
+     * Average the previous targets with the new one. Yaw is averaged circularly so a target on the
+     * other side of -180/180 does not send the camera through the long way around.
+     */
+    private Rotation averagedTarget(Rotation desired) {
+        int ticks = Math.max(1, Baritone.settings().smoothLookTicks.value);
+        double sin = 0;
+        double cos = 0;
+        double pitch = 0;
+        int count = 0;
+        double yaw = Math.toRadians(desired.getYaw());
+        sin += Math.sin(yaw);
+        cos += Math.cos(yaw);
+        pitch += desired.getPitch();
+        count++;
+        java.util.Iterator<Float> yaws = this.smoothYawBuffer.descendingIterator();
+        java.util.Iterator<Float> pitches = this.smoothPitchBuffer.descendingIterator();
+        while (count < ticks && yaws.hasNext() && pitches.hasNext()) {
+            double y = Math.toRadians(yaws.next());
+            sin += Math.sin(y);
+            cos += Math.cos(y);
+            pitch += pitches.next();
+            count++;
+        }
+        float averagedYaw = (float) Math.toDegrees(Math.atan2(sin, cos));
+        return new Rotation(averagedYaw, (float) (pitch / count));
     }
 
     private static final class AimProcessor extends AbstractAimProcessor {
