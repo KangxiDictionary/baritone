@@ -120,6 +120,9 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private Set<BlockPos> plannedDirectTargets;
     /** First walking round of the currently cached plan, if it has one. */
     private PlannedRound plannedWalkRound;
+    /** After a walk to a mining stand fails, finish only what is reachable and drop the rest. */
+    private boolean finishReachableOnly;
+    private int walkFailures;
     /**
      * AUTO decides between DIRECT and WALK with {@link #chooseApproach}. Once WALK is chosen the
      * process keeps following the path until it is idle at its goal, so direct mining cannot
@@ -222,15 +225,35 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                 collectingDrops = false;
                 collectDeadline = 0;
                 collectQuietUntil = 0;
-            } else if (approach == MiningApproach.WALK && walkStand != null) {
-                // The failed path was to a planned stand, not to an ore. Reject that stand
-                // and replan instead of blaming and blacklisting a reachable target.
-                rejectedWalkStands.add(walkStand);
-                walkStand = null;
-                walkRoundTargets.clear();
-                plannedWalkRound = null;
-                directPlanSeedTick = -1;
-                approach = MiningApproach.AUTO;
+            } else if (approach == MiningApproach.WALK) {
+                walkFailures++;
+                if (walkStand != null) {
+                    // The failed path was to a planned stand, not to an ore. Reject that stand
+                    // and replan instead of blaming and blacklisting a reachable target.
+                    rejectedWalkStands.add(walkStand);
+                    walkStand = null;
+                    walkRoundTargets.clear();
+                    plannedWalkRound = null;
+                    directPlanSeedTick = -1;
+                    approach = MiningApproach.AUTO;
+                    if (walkFailures >= 2) {
+                        finishReachableOnly = true;
+                    }
+                } else {
+                    // There is no reachable stand for the legacy "stand below the target" walk
+                    // (for example the top of a tree after the lower logs are gone, or a floating
+                    // cluster with nothing to pillar up with). Turning and mining what is in
+                    // reach is then the only progress; give up the rest instead of looping.
+                    walkTargets.clear();
+                    plannedWalkRound = null;
+                    directPlanSeedTick = -1;
+                    approach = MiningApproach.AUTO;
+                    finishReachableOnly = true;
+                    logDirect("No reachable stand for the remaining targets; mining what is reachable and giving up the rest");
+                }
+            } else if (finishReachableOnly) {
+                // A stale path failure while finishing the reachable remainder; the direct round
+                // below decides when to abandon the rest.
             } else if (!knownOreLocations.isEmpty() && Baritone.settings().blacklistClosestOnFailure.value) {
                 logDirect("Unable to find any path to " + filter + ", blacklisting presumably unreachable closest instance...");
                 if (Baritone.settings().notificationOnMineFail.value) {
@@ -340,6 +363,10 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (approach == MiningApproach.DIRECT) {
             direct = pickReachableTarget(directCandidates);
             if (direct.isEmpty() && !directCandidates.isEmpty()) {
+                if (finishReachableOnly && veinActive) {
+                    abandonRemainingTargets();
+                    return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
+                }
                 // The live aim check disagreed with the plan (or a planned block is now hidden).
                 // Use the planned walk round when available; otherwise re-plan next tick.
                 if (choice != null && choice.walkRound() != null
@@ -615,6 +642,8 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         veinRemaining.clear();
         veinRemaining.addAll(best);
         roundMined.clear();
+        finishReachableOnly = false;
+        walkFailures = 0;
         walkTargets.clear();
         walkStand = null;
         walkRoundTargets.clear();
@@ -647,6 +676,16 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
      * than the mining itself. Buried or unplannable clusters fall back to the old comparison.
      */
     private MiningApproach chooseApproach(Set<BlockPos> targets) {
+        if (finishReachableOnly) {
+            plannedDirectTargets = null;
+            plannedWalkRound = null;
+            lastRoundChoice = null;
+            directPlanSeedTick = seedTick;
+            directPlanHash = targets.hashCode();
+            directPlanFeet = ctx.playerFeet().asLong();
+            directPlanResult = true;
+            return MiningApproach.DIRECT;
+        }
         if (targets.isEmpty()) {
             plannedDirectTargets = null;
             plannedWalkRound = null;
@@ -973,6 +1012,45 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         // Option B: walk to the rest first, then handle the whole cluster from there.
         double walkFirst = travelRemaining + miningAll + first;
         return directFirst <= walkFirst + WALK_MARGIN_TICKS;
+    }
+
+    /**
+     * The remaining targets of this cluster have no reachable stand and cannot be finished by
+     * turning from the current position either. Blacklist the leftover so neither this cluster nor
+     * a later rescan keeps retrying something the current inventory cannot reach, then collect
+     * the drops of what was actually mined.
+     */
+    private void abandonRemainingTargets() {
+        if (!veinActive || veinRemaining.isEmpty()) {
+            finishReachableOnly = false;
+            walkFailures = 0;
+            return;
+        }
+        int abandoned = veinRemaining.size();
+        boolean minedSomething = !roundMined.isEmpty();
+        blacklist.addAll(veinRemaining);
+        knownOreLocations.removeAll(veinRemaining);
+        localTargets.removeAll(veinRemaining);
+        seedTargets.removeAll(veinRemaining);
+        veinRemaining.clear();
+        veinActive = false;
+        approach = MiningApproach.AUTO;
+        walkTargets.clear();
+        walkStand = null;
+        walkRoundTargets.clear();
+        directRoundTargets.clear();
+        rejectedWalkStands.clear();
+        finishReachableOnly = false;
+        walkFailures = 0;
+        plannedDirectTargets = null;
+        plannedWalkRound = null;
+        lastRoundChoice = null;
+        directPlanSeedTick = -1;
+        updateRenderTargets();
+        logDirect("Unable to reach " + abandoned + " remaining target blocks; giving up on them");
+        if (minedSomething) {
+            beginCollect(System.currentTimeMillis());
+        }
     }
 
     private double walkTicks(Collection<BlockPos> targets, double reach) {
@@ -1785,6 +1863,8 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         this.veinRemaining.clear();
         this.veinActive = false;
         this.approach = MiningApproach.AUTO;
+        this.finishReachableOnly = false;
+        this.walkFailures = 0;
         this.walkTargets.clear();
         this.walkStand = null;
         this.walkRoundTargets.clear();
