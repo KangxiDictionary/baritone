@@ -101,7 +101,6 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     /** Total candidate stands evaluated in one planning pass. */
     private static final int MAX_STAND_CANDIDATES = 64;
     /** Only this many best-scoring stands pay for the local walk search. */
-    private static final int EXACT_WALK_CANDIDATES = 4;
     /** Cap on greedy aim changes in a single planned round. */
     private static final int MAX_AIMS_PER_ROUND = 32;
 
@@ -134,9 +133,6 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     }
     /** One candidate ray for a round, with its cost broken down so the planner can compare rays. */
     private record RayChoice(BlockAim.Ray ray, double turnTicks, double targetTicks, double clearTicks, int progress) {
-    }
-    /** A candidate stand with its cheap pre-ranking score and the rotation the walk would end at. */
-    private record StandCandidate(BlockPos stand, double score, Rotation arrival) {
     }
     private volatile List<BlockPos> renderActiveTargets = List.of();
     private volatile List<BlockPos> renderPendingTargets = List.of();
@@ -494,31 +490,17 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (stands.isEmpty() && nextCount < orderedTargets.size()) {
             stands = candidateStances(orderedTargets, feet, context, reach, availablePlaces);
         }
-        List<StandCandidate> candidates = new ArrayList<>();
+        // Evaluate every candidate stand with an actual local route search. The route search is
+        // shared across all candidates and is only a cost calculation; nothing is executed until
+        // the winning round is picked.
+        Map<BlockPos, MineWalk.Result> walks = MineWalk.findMany(context, feet, stands);
         for (BlockPos stand : stands) {
-            if (stand.equals(feet)) {
+            MineWalk.Result walk = walks.get(stand);
+            if (walk == null) {
                 continue;
             }
-            Rotation arrival = arrivalRotation(feet, stand, currentRotation);
-            PlannedRound round = evaluateRound(stand, walkTicks(feet, stand), arrival, planTargets, context, reach);
-            if (round == null || round.targets().isEmpty()) {
-                continue;
-            }
-            double score = scoreRound(round, planTargets, context, reach);
-            candidates.add(new StandCandidate(stand, score, arrival));
-        }
-        candidates.sort(Comparator.comparingDouble(StandCandidate::score));
-        int exact = 0;
-        for (StandCandidate candidate : candidates) {
-            if (exact++ >= EXACT_WALK_CANDIDATES) {
-                break;
-            }
-            Optional<MineWalk.Result> walk = MineWalk.find(context, feet, candidate.stand());
-            if (walk.isEmpty()) {
-                continue;
-            }
-            Rotation arrival = new Rotation(walk.get().arrivalYaw(), currentRotation.getPitch());
-            PlannedRound round = evaluateRound(candidate.stand(), walk.get().ticks(), arrival, planTargets, context, reach);
+            Rotation arrival = new Rotation(walk.arrivalYaw(), currentRotation.getPitch());
+            PlannedRound round = evaluateRound(stand, walk.ticks(), arrival, planTargets, context, reach);
             if (round == null || round.targets().isEmpty()) {
                 continue;
             }
@@ -760,16 +742,6 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         return availablePlaces > 0 && below.canBeReplaced();
     }
 
-    private Rotation arrivalRotation(BlockPos from, BlockPos stand, Rotation current) {
-        if (stand.equals(from)) {
-            return current;
-        }
-        double eyeHeight = ctx.player().getEyeHeight();
-        Vec3 eye = new Vec3(from.getX() + 0.5, from.getY() + eyeHeight, from.getZ() + 0.5);
-        Vec3 dest = new Vec3(stand.getX() + 0.5, stand.getY() + eyeHeight, stand.getZ() + 0.5);
-        return RotationUtils.calcRotationFromVec3d(eye, dest, current);
-    }
-
     private BlockAim.View viewAt(BlockPos stand, Rotation rotation) {
         double eyeHeight = ctx.player().getEyeHeight();
         return new BlockAim.View(new Vec3(stand.getX() + 0.5, stand.getY() + eyeHeight, stand.getZ() + 0.5),
@@ -791,11 +763,6 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         double dy = a.getY() - b.getY();
         double dz = a.getZ() - b.getZ();
         return dx * dx + dy * dy + dz * dz;
-    }
-
-    /** Cheap pre-ranking estimate. The chosen stands are re-costed with {@link MineWalk}. */
-    private static double walkTicks(BlockPos from, BlockPos to) {
-        return Math.sqrt(distanceSq(from, to)) / WALK_BLOCKS_PER_TICK * WALK_DETOUR_FACTOR;
     }
 
     private double walkTicksToBlock(BlockPos stand, BlockPos target, double reach) {

@@ -25,11 +25,15 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.PriorityQueue;
+import java.util.Set;
 
 import static baritone.api.pathing.movement.ActionCosts.COST_INF;
 import static baritone.api.pathing.movement.ActionCosts.FALL_N_BLOCKS_COST;
@@ -60,11 +64,11 @@ final class MineWalk {
     private record Entry(double cost, double estimate, Node node, float yaw) {
     }
 
-    private static final int HORIZONTAL_MARGIN = 5;
-    private static final int VERTICAL_MARGIN = 4;
+    private static final int HORIZONTAL_MARGIN = 10;
+    private static final int VERTICAL_MARGIN = 5;
     private static final int MAX_FALL = 3;
-    private static final double MAX_COST = 800.0;
-    private static final int MAX_EXPANSIONS = 8000;
+    private static final double MAX_COST = 1200.0;
+    private static final int MAX_EXPANSIONS = 15000;
     private static final int MAX_PLACES = 64;
     private static final int[][] HORIZONTALS = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
     private static final double HORIZONTAL_COST = SPRINT_ONE_BLOCK_COST;
@@ -72,24 +76,53 @@ final class MineWalk {
     private MineWalk() {}
 
     static Optional<Result> find(CalculationContext context, BlockPos start, BlockPos goal) {
+        return Optional.ofNullable(findMany(context, start, List.of(goal)).get(goal));
+    }
+
+    /**
+     * Evaluate routes from start to every goal in one search. This is what the round planner uses:
+     * whether to tunnel through a block from here or walk around it is decided from the same
+     * shortest-path calculation, not from a Euclidean distance guess. Nothing is executed here.
+     */
+    static Map<BlockPos, Result> findMany(CalculationContext context, BlockPos start, Collection<BlockPos> goals) {
+        if (goals.isEmpty()) {
+            return Map.of();
+        }
+        List<BlockPos> goalList = new java.util.ArrayList<>(goals);
+        Set<BlockPos> remainingGoals = new HashSet<>(goalList);
         int availablePlaces = Math.min(MineCost.availablePlaceBlocks(context.baritone.getPlayerContext()), MAX_PLACES);
         double eyeHeight = context.baritone.getPlayerContext().player().getEyeHeight();
         float startYaw = context.baritone.getPlayerContext().playerRotations().getYaw();
-        int minX = Math.min(start.getX(), goal.getX()) - HORIZONTAL_MARGIN;
-        int maxX = Math.max(start.getX(), goal.getX()) + HORIZONTAL_MARGIN;
-        int minZ = Math.min(start.getZ(), goal.getZ()) - HORIZONTAL_MARGIN;
-        int maxZ = Math.max(start.getZ(), goal.getZ()) + HORIZONTAL_MARGIN;
-        int minY = Math.min(start.getY(), goal.getY()) - VERTICAL_MARGIN;
-        int maxY = Math.max(start.getY(), goal.getY()) + VERTICAL_MARGIN;
+        int minX = start.getX();
+        int maxX = start.getX();
+        int minZ = start.getZ();
+        int maxZ = start.getZ();
+        int minY = start.getY();
+        int maxY = start.getY();
+        for (BlockPos goal : goalList) {
+            minX = Math.min(minX, goal.getX());
+            maxX = Math.max(maxX, goal.getX());
+            minZ = Math.min(minZ, goal.getZ());
+            maxZ = Math.max(maxZ, goal.getZ());
+            minY = Math.min(minY, goal.getY());
+            maxY = Math.max(maxY, goal.getY());
+        }
+        minX -= HORIZONTAL_MARGIN;
+        maxX += HORIZONTAL_MARGIN;
+        minZ -= HORIZONTAL_MARGIN;
+        maxZ += HORIZONTAL_MARGIN;
+        minY -= VERTICAL_MARGIN;
+        maxY += VERTICAL_MARGIN;
 
         Node startNode = new Node(start, 0);
         Map<Node, Double> best = new HashMap<>();
         best.put(startNode, 0.0);
         PriorityQueue<Entry> queue = new PriorityQueue<>(Comparator.comparingDouble(Entry::estimate));
-        queue.add(new Entry(0, heuristic(start, goal), startNode, startYaw));
+        queue.add(new Entry(0, heuristic(start, goalList), startNode, startYaw));
         int expansions = 0;
+        Map<BlockPos, Result> results = new HashMap<>();
 
-        while (!queue.isEmpty() && expansions++ < MAX_EXPANSIONS) {
+        while (!queue.isEmpty() && expansions++ < MAX_EXPANSIONS && !remainingGoals.isEmpty()) {
             Entry entry = queue.poll();
             if (entry.cost > best.getOrDefault(entry.node, Double.POSITIVE_INFINITY) + 1.0e-9) {
                 continue;
@@ -97,8 +130,11 @@ final class MineWalk {
             if (entry.cost > MAX_COST) {
                 continue;
             }
-            if (entry.node.pos.equals(goal)) {
-                return Optional.of(new Result(entry.cost, entry.node.places, entry.yaw));
+            if (remainingGoals.remove(entry.node.pos)) {
+                results.put(entry.node.pos, new Result(entry.cost, entry.node.places, entry.yaw));
+                if (remainingGoals.isEmpty()) {
+                    break;
+                }
             }
             BlockPos pos = entry.node.pos;
             for (int[] dir : HORIZONTALS) {
@@ -107,17 +143,17 @@ final class MineWalk {
                         continue;
                     }
                     tryMove(context, entry, pos, pos.getX() + dir[0], pos.getY() + dy, pos.getZ() + dir[1],
-                            minX, maxX, minZ, maxZ, minY, maxY, goal, availablePlaces, eyeHeight, best, queue);
+                            minX, maxX, minZ, maxZ, minY, maxY, goalList, availablePlaces, eyeHeight, best, queue);
                 }
             }
             // Pillar straight up: place a block in the feet cell and jump on it.
-            tryPillar(context, entry, pos, minX, maxX, minZ, maxZ, minY, maxY, goal, availablePlaces, eyeHeight, best, queue);
+            tryPillar(context, entry, pos, minX, maxX, minZ, maxZ, minY, maxY, goalList, availablePlaces, eyeHeight, best, queue);
         }
-        return Optional.empty();
+        return results;
     }
 
     private static void tryMove(CalculationContext context, Entry entry, BlockPos from, int x, int y, int z,
-                                int minX, int maxX, int minZ, int maxZ, int minY, int maxY, BlockPos goal,
+                                int minX, int maxX, int minZ, int maxZ, int minY, int maxY, List<BlockPos> goals,
                                 int availablePlaces, double eyeHeight, Map<Node, Double> best,
                                 PriorityQueue<Entry> queue) {
         BlockPos dest = new BlockPos(x, y, z);
@@ -170,11 +206,11 @@ final class MineWalk {
             return;
         }
         Node result = new Node(dest, places);
-        relax(result, cost, arrivalYaw(from, dest, entry.yaw, eyeHeight), goal, best, queue);
+        relax(result, cost, arrivalYaw(from, dest, entry.yaw, eyeHeight), goals, best, queue);
     }
 
     private static void tryPillar(CalculationContext context, Entry entry, BlockPos from,
-                                  int minX, int maxX, int minZ, int maxZ, int minY, int maxY, BlockPos goal,
+                                  int minX, int maxX, int minZ, int maxZ, int minY, int maxY, List<BlockPos> goals,
                                   int availablePlaces, double eyeHeight, Map<Node, Double> best,
                                   PriorityQueue<Entry> queue) {
         BlockPos dest = from.above();
@@ -203,7 +239,7 @@ final class MineWalk {
             return;
         }
         Node result = new Node(dest, places);
-        relax(result, cost, arrivalYaw(from, dest, entry.yaw, eyeHeight), goal, best, queue);
+        relax(result, cost, arrivalYaw(from, dest, entry.yaw, eyeHeight), goals, best, queue);
     }
 
     private static Support supportCost(CalculationContext context, BlockPos supportPos, boolean belowOnly) {
@@ -230,21 +266,25 @@ final class MineWalk {
     private record Support(double cost, int places) {
     }
 
-    private static void relax(Node node, double cost, float yaw, BlockPos goal, Map<Node, Double> best,
+    private static void relax(Node node, double cost, float yaw, List<BlockPos> goals, Map<Node, Double> best,
                               PriorityQueue<Entry> queue) {
         if (cost >= best.getOrDefault(node, Double.POSITIVE_INFINITY) - 1.0e-9) {
             return;
         }
         best.put(node, cost);
-        queue.add(new Entry(cost, cost + heuristic(node.pos, goal), node, yaw));
+        queue.add(new Entry(cost, cost + heuristic(node.pos, goals), node, yaw));
     }
 
-    private static double heuristic(BlockPos from, BlockPos to) {
-        int dx = Math.abs(from.getX() - to.getX());
-        int dz = Math.abs(from.getZ() - to.getZ());
-        // Deliberately ignores vertical movement: a fall can be cheaper than a walk, so charging
-        // each vertical block here would make the heuristic inadmissible.
-        return (dx + dz) * HORIZONTAL_COST;
+    private static double heuristic(BlockPos from, List<BlockPos> goals) {
+        double best = Double.POSITIVE_INFINITY;
+        for (BlockPos to : goals) {
+            int dx = Math.abs(from.getX() - to.getX());
+            int dz = Math.abs(from.getZ() - to.getZ());
+            // Deliberately ignores vertical movement: a fall can be cheaper than a walk, so charging
+            // each vertical block here would make the heuristic inadmissible.
+            best = Math.min(best, (dx + dz) * HORIZONTAL_COST);
+        }
+        return best;
     }
 
     private static float arrivalYaw(BlockPos from, BlockPos to, float startYaw, double eyeHeight) {

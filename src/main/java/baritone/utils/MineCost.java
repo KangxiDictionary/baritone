@@ -61,7 +61,7 @@ public final class MineCost {
         if (!context.allowBreak && !context.allowBreakAnyway.contains(state.getBlock())) {
             return COST_INF;
         }
-        if (needDrop && !canHarvest(state, context.baritone.getPlayerContext())) {
+        if (needDrop && !canHarvest(state, context)) {
             return COST_INF;
         }
         double ticks = MovementHelper.getMiningDurationTicks(context, pos.getX(), pos.getY(), pos.getZ(), state, true);
@@ -81,25 +81,24 @@ public final class MineCost {
     /**
      * Whether the player owns a tool that can make this block drop.
      */
-    public static boolean canHarvest(BlockState state, IPlayerContext ctx) {
+    public static boolean canHarvest(BlockState state, CalculationContext context) {
         if (!state.requiresCorrectToolForDrops()) {
             return true;
         }
+        IPlayerContext ctx = context.baritone.getPlayerContext();
         Player player = ctx.player();
-        if (!Baritone.settings().autoTool.value) {
-            ItemStack selected = player.getInventory().getItem(player.getInventory().getSelectedSlot());
-            return !selected.isEmpty() && selected.isCorrectToolForDrops(state);
+        int slot;
+        if (Baritone.settings().autoTool.value) {
+            slot = context.toolSet.getBestSlot(
+                    state.getBlock(),
+                    Baritone.settings().preferSilkTouch.value,
+                    false
+            );
+        } else {
+            slot = player.getInventory().getSelectedSlot();
         }
-        // ToolSet.getBestSlot and MovementHelper.switchToBestToolFor only look at the hotbar.
-        // Counting a pickaxe in slot 20 here would make the planner try a target the miner
-        // cannot actually harvest.
-        for (int i = 0; i < 9; i++) {
-            ItemStack stack = player.getInventory().getItem(i);
-            if (!stack.isEmpty() && stack.isCorrectToolForDrops(state)) {
-                return true;
-            }
-        }
-        return false;
+        ItemStack selected = player.getInventory().getItem(slot);
+        return !selected.isEmpty() && selected.isCorrectToolForDrops(state);
     }
 
     /**
