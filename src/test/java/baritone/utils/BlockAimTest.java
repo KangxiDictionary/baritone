@@ -97,4 +97,77 @@ public class BlockAimTest {
         assertEquals(2, aim.get().targets().size());
         assertEquals(first, aim.get().pos());
     }
+
+    private static BlockGetter world(Map<BlockPos, BlockState> states) {
+        return new BlockGetter() {
+            @Override
+            public BlockEntity getBlockEntity(BlockPos pos) {
+                return null;
+            }
+
+            @Override
+            public BlockState getBlockState(BlockPos pos) {
+                return states.getOrDefault(pos, Blocks.AIR.defaultBlockState());
+            }
+
+            @Override
+            public FluidState getFluidState(BlockPos pos) {
+                return getBlockState(pos).getFluidState();
+            }
+
+            @Override
+            public int getMinY() {
+                return -64;
+            }
+
+            @Override
+            public int getHeight() {
+                return 384;
+            }
+        };
+    }
+
+    @Test
+    public void rayThroughCollectsBlockerButNotBlocksBehindTarget() {
+        Map<BlockPos, BlockState> states = new HashMap<>();
+        BlockPos blocker = new BlockPos(0, 1, 2);
+        BlockPos target = new BlockPos(0, 1, 3);
+        BlockPos behind = new BlockPos(0, 1, 4);
+        states.put(blocker, Blocks.STONE.defaultBlockState());
+        states.put(target, Blocks.STONE.defaultBlockState());
+        states.put(behind, Blocks.STONE.defaultBlockState());
+        List<BlockAim.Ray> rays = BlockAim.raysThrough(
+                new BlockAim.View(new Vec3(0.5, 1.5, 0.5), new Rotation(0, 0), world(states)),
+                List.of(target), 6, pos -> true);
+        assertEquals(1, rays.size());
+        assertEquals(List.of(blocker, target), rays.get(0).chain());
+        assertEquals(List.of(target), rays.get(0).targets());
+    }
+
+    @Test
+    public void rayThroughStopsAtUnbreakableBlocker() {
+        Map<BlockPos, BlockState> states = new HashMap<>();
+        BlockPos blocker = new BlockPos(0, 1, 2);
+        BlockPos target = new BlockPos(0, 1, 3);
+        states.put(blocker, Blocks.BEDROCK.defaultBlockState());
+        states.put(target, Blocks.STONE.defaultBlockState());
+        List<BlockAim.Ray> rays = BlockAim.raysThrough(
+                new BlockAim.View(new Vec3(0.5, 1.5, 0.5), new Rotation(0, 0), world(states)),
+                List.of(target), 6, pos -> !pos.equals(blocker));
+        assertTrue(rays.isEmpty());
+    }
+
+    @Test
+    public void rayThroughCoversSeveralTargetsOnOneLine() {
+        Map<BlockPos, BlockState> states = new HashMap<>();
+        BlockPos first = new BlockPos(0, 1, 2);
+        BlockPos second = new BlockPos(0, 1, 3);
+        states.put(first, Blocks.STONE.defaultBlockState());
+        states.put(second, Blocks.STONE.defaultBlockState());
+        List<BlockAim.Ray> rays = BlockAim.raysThrough(
+                new BlockAim.View(new Vec3(0.5, 1.5, 0.5), new Rotation(0, 0), world(states)),
+                List.of(first, second), 6, pos -> true);
+        assertEquals(2, rays.size());
+        assertTrue(rays.stream().anyMatch(ray -> ray.targets().size() == 2));
+    }
 }

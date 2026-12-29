@@ -40,6 +40,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
+import java.util.function.Predicate;
 
 /**
  * Chooses which reachable block to look at and which rotation to use.
@@ -122,6 +123,107 @@ public final class BlockAim {
             targets.add(block);
         }
         return best(ctx, targets, reach, defaultCost(), null, 0, false, false);
+    }
+
+    /**
+     * One line of sight that may require digging through non-target blocks first.
+     * {@code chain} is the ordered list of solid blocks the ray passes through, including the
+     * target blocks; {@code targets} is the subset of {@code chain} that the caller asked for.
+     */
+    public record Ray(Rotation rotation, List<BlockPos> chain, List<BlockPos> targets) {
+    }
+
+    /**
+     * All target-centred rays that can reach a target, allowing intervening blocks to be removed.
+     * Unlike {@link #plan(View, Collection, double)}, a non-target block does not terminate the
+     * ray: it is added to the chain when {@code canBreak} accepts it. An unbreakable block still
+     * terminates the ray, because nothing behind it can be reached.
+     */
+    public static List<Ray> raysThrough(View view, Collection<BlockPos> blocks, double reach, Predicate<BlockPos> canBreak) {
+        Set<BlockPos> targetSet = new LinkedHashSet<>(blocks);
+        List<Ray> rays = new ArrayList<>(targetSet.size());
+        for (BlockPos block : targetSet) {
+            if (eyeToBlockDistanceSq(view.eye(), block) > reach * reach) {
+                continue;
+            }
+            Vec3 center = new Vec3(block.getX() + 0.5, block.getY() + 0.5, block.getZ() + 0.5);
+            Rotation rotation = RotationUtils.calcRotationFromVec3d(view.eye(), center, view.rotation());
+            List<BlockPos> chain = new ArrayList<>();
+            List<BlockPos> hits = new ArrayList<>();
+            traceThrough(view.eye(), view.world(), rotation, reach, targetSet, canBreak, chain, hits);
+            if (!hits.isEmpty()) {
+                // Blocks behind the last target are irrelevant. Keeping them would make a ray
+                // look more expensive (or even blocked) for no reason.
+                int lastHit = chain.lastIndexOf(hits.get(hits.size() - 1));
+                rays.add(new Ray(rotation, List.copyOf(chain.subList(0, lastHit + 1)), List.copyOf(hits)));
+            }
+        }
+        return rays;
+    }
+
+    /**
+     * Squared distance from the eye to the closest point of the block's bounding box. Minecraft
+     * reach is measured against the box, not the centre, so a target whose centre is just over the
+     * reach limit can still be aimed at from its near face.
+     */
+    public static double eyeToBlockDistanceSq(Vec3 eye, BlockPos pos) {
+        double dx = Math.max(0, Math.max(pos.getX() - eye.x, eye.x - (pos.getX() + 1)));
+        double dy = Math.max(0, Math.max(pos.getY() - eye.y, eye.y - (pos.getY() + 1)));
+        double dz = Math.max(0, Math.max(pos.getZ() - eye.z, eye.z - (pos.getZ() + 1)));
+        return dx * dx + dy * dy + dz * dz;
+    }
+
+    private static void traceThrough(Vec3 eye, BlockGetter world, Rotation rotation, double reach,
+                                     Set<BlockPos> targets, Predicate<BlockPos> canBreak,
+                                     List<BlockPos> chain, List<BlockPos> hits) {
+        Vec3 direction = RotationUtils.calcLookDirectionFromRotation(rotation);
+        Vec3 end = eye.add(direction.scale(reach));
+        int x = (int) Math.floor(eye.x);
+        int y = (int) Math.floor(eye.y);
+        int z = (int) Math.floor(eye.z);
+        int stepX = direction.x > 0 ? 1 : direction.x < 0 ? -1 : 0;
+        int stepY = direction.y > 0 ? 1 : direction.y < 0 ? -1 : 0;
+        int stepZ = direction.z > 0 ? 1 : direction.z < 0 ? -1 : 0;
+        double deltaX = stepX == 0 ? Double.POSITIVE_INFINITY : Math.abs(1.0 / direction.x);
+        double deltaY = stepY == 0 ? Double.POSITIVE_INFINITY : Math.abs(1.0 / direction.y);
+        double deltaZ = stepZ == 0 ? Double.POSITIVE_INFINITY : Math.abs(1.0 / direction.z);
+        double maxX = stepX == 0 ? Double.POSITIVE_INFINITY
+                : (stepX > 0 ? (x + 1 - eye.x) / direction.x : (x - eye.x) / direction.x);
+        double maxY = stepY == 0 ? Double.POSITIVE_INFINITY
+                : (stepY > 0 ? (y + 1 - eye.y) / direction.y : (y - eye.y) / direction.y);
+        double maxZ = stepZ == 0 ? Double.POSITIVE_INFINITY
+                : (stepZ > 0 ? (z + 1 - eye.z) / direction.z : (z - eye.z) / direction.z);
+        double distance = 0;
+        while (distance <= reach) {
+            BlockPos pos = new BlockPos(x, y, z);
+            BlockState state = world.getBlockState(pos);
+            VoxelShape shape = state.getShape(world, pos);
+            boolean intersects = !shape.isEmpty() && shape.clip(eye, end, pos) != null;
+            if (intersects) {
+                if (!canBreak.test(pos)) {
+                    break;
+                }
+                chain.add(pos);
+                if (targets.contains(pos)) {
+                    hits.add(pos);
+                }
+            }
+            double next = Math.min(maxX, Math.min(maxY, maxZ));
+            if (next > reach) {
+                break;
+            }
+            if (maxX <= maxY && maxX <= maxZ) {
+                x += stepX;
+                maxX += deltaX;
+            } else if (maxY <= maxZ) {
+                y += stepY;
+                maxY += deltaY;
+            } else {
+                z += stepZ;
+                maxZ += deltaZ;
+            }
+            distance = next;
+        }
     }
 
     /**

@@ -1,0 +1,256 @@
+/*
+ * This file is part of Baritone.
+ *
+ * Baritone is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Lesser General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * Baritone is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Lesser General Public License for more details.
+ *
+ * You should have received a copy of the GNU Lesser General Public License
+ * along with Baritone.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+package baritone.process;
+
+import baritone.api.utils.Rotation;
+import baritone.api.utils.RotationUtils;
+import baritone.pathing.movement.CalculationContext;
+import baritone.utils.MineCost;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.Vec3;
+
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.Optional;
+import java.util.PriorityQueue;
+
+import static baritone.api.pathing.movement.ActionCosts.COST_INF;
+import static baritone.api.pathing.movement.ActionCosts.FALL_N_BLOCKS_COST;
+import static baritone.api.pathing.movement.ActionCosts.JUMP_ONE_BLOCK_COST;
+import static baritone.api.pathing.movement.ActionCosts.SPRINT_ONE_BLOCK_COST;
+import static baritone.api.pathing.movement.ActionCosts.WALK_ONE_BLOCK_COST;
+
+/**
+ * A small, bounded shortest-path search for "how much would it cost to stand there?".
+ * <p>
+ * The stand planner must be able to compare a stand that is two blocks away with one that is ten
+ * blocks up and requires pillaring, and it must know about tunnels and the player's block budget.
+ * Running the full pathfinder for every candidate stand is far too expensive, so this uses the
+ * same actions that matter for mining stands (walk, step up/down, tunnel, pillar) with Baritone's
+ * action costs and the break costs from {@link MineCost}. It is intentionally local: a caller
+ * gives a start and goal and gets back the cheapest modelled route, or nothing when the route is
+ * outside the local box or cost limit.
+ */
+final class MineWalk {
+
+    /** A local search result. {@code arrivalYaw} is the direction of the last step into the stand. */
+    record Result(double ticks, int places, float arrivalYaw) {
+    }
+
+    private record Node(BlockPos pos, int places) {
+    }
+
+    private record Entry(double cost, double estimate, Node node, float yaw) {
+    }
+
+    private static final int HORIZONTAL_MARGIN = 5;
+    private static final int VERTICAL_MARGIN = 4;
+    private static final int MAX_FALL = 3;
+    private static final double MAX_COST = 800.0;
+    private static final int MAX_EXPANSIONS = 8000;
+    private static final int MAX_PLACES = 64;
+    private static final int[][] HORIZONTALS = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    private static final double HORIZONTAL_COST = SPRINT_ONE_BLOCK_COST;
+
+    private MineWalk() {}
+
+    static Optional<Result> find(CalculationContext context, BlockPos start, BlockPos goal) {
+        int availablePlaces = Math.min(MineCost.availablePlaceBlocks(context.baritone.getPlayerContext()), MAX_PLACES);
+        double eyeHeight = context.baritone.getPlayerContext().player().getEyeHeight();
+        float startYaw = context.baritone.getPlayerContext().playerRotations().getYaw();
+        int minX = Math.min(start.getX(), goal.getX()) - HORIZONTAL_MARGIN;
+        int maxX = Math.max(start.getX(), goal.getX()) + HORIZONTAL_MARGIN;
+        int minZ = Math.min(start.getZ(), goal.getZ()) - HORIZONTAL_MARGIN;
+        int maxZ = Math.max(start.getZ(), goal.getZ()) + HORIZONTAL_MARGIN;
+        int minY = Math.min(start.getY(), goal.getY()) - VERTICAL_MARGIN;
+        int maxY = Math.max(start.getY(), goal.getY()) + VERTICAL_MARGIN;
+
+        Node startNode = new Node(start, 0);
+        Map<Node, Double> best = new HashMap<>();
+        best.put(startNode, 0.0);
+        PriorityQueue<Entry> queue = new PriorityQueue<>(Comparator.comparingDouble(Entry::estimate));
+        queue.add(new Entry(0, heuristic(start, goal), startNode, startYaw));
+        int expansions = 0;
+
+        while (!queue.isEmpty() && expansions++ < MAX_EXPANSIONS) {
+            Entry entry = queue.poll();
+            if (entry.cost > best.getOrDefault(entry.node, Double.POSITIVE_INFINITY) + 1.0e-9) {
+                continue;
+            }
+            if (entry.cost > MAX_COST) {
+                continue;
+            }
+            if (entry.node.pos.equals(goal)) {
+                return Optional.of(new Result(entry.cost, entry.node.places, entry.yaw));
+            }
+            BlockPos pos = entry.node.pos;
+            for (int[] dir : HORIZONTALS) {
+                for (int dy = 1; dy >= -MAX_FALL; dy--) {
+                    if (dy < 0 && pos.getY() + dy < minY) {
+                        continue;
+                    }
+                    tryMove(context, entry, pos, pos.getX() + dir[0], pos.getY() + dy, pos.getZ() + dir[1],
+                            minX, maxX, minZ, maxZ, minY, maxY, goal, availablePlaces, eyeHeight, best, queue);
+                }
+            }
+            // Pillar straight up: place a block in the feet cell and jump on it.
+            tryPillar(context, entry, pos, minX, maxX, minZ, maxZ, minY, maxY, goal, availablePlaces, eyeHeight, best, queue);
+        }
+        return Optional.empty();
+    }
+
+    private static void tryMove(CalculationContext context, Entry entry, BlockPos from, int x, int y, int z,
+                                int minX, int maxX, int minZ, int maxZ, int minY, int maxY, BlockPos goal,
+                                int availablePlaces, double eyeHeight, Map<Node, Double> best,
+                                PriorityQueue<Entry> queue) {
+        BlockPos dest = new BlockPos(x, y, z);
+        if (x < minX || x > maxX || z < minZ || z > maxZ || y < minY || y > maxY) {
+            return;
+        }
+        if (!context.bsi.worldContainsLoadedChunk(x, z)) {
+            return;
+        }
+        double horizontal = context.canSprint ? SPRINT_ONE_BLOCK_COST : WALK_ONE_BLOCK_COST;
+        double cost = entry.cost;
+        int places = entry.node.places;
+        if (y == from.getY() + 1) {
+            // MovementAscend charges one jump, not a walk plus a jump.
+            cost += Math.max(JUMP_ONE_BLOCK_COST, WALK_ONE_BLOCK_COST) + context.jumpPenalty;
+        } else {
+            cost += horizontal;
+        }
+        if (y < from.getY()) {
+            int fall = from.getY() - y;
+            if (fall > MAX_FALL) {
+                return;
+            }
+            cost += FALL_N_BLOCKS_COST[fall];
+        }
+        if (y < from.getY()) {
+            // The fall path must be clear between the destination and the source column.
+            for (int yy = y; yy < from.getY(); yy++) {
+                BlockPos cell = new BlockPos(x, yy, z);
+                double breakTicks = MineCost.breakTicks(context, cell);
+                if (breakTicks > 1.0e-9) {
+                    return;
+                }
+            }
+        }
+        for (BlockPos cell : new BlockPos[]{dest, dest.above()}) {
+            double breakTicks = MineCost.breakTicks(context, cell);
+            if (breakTicks >= COST_INF) {
+                return;
+            }
+            cost += breakTicks;
+        }
+        Support support = supportCost(context, dest.below(), y < from.getY());
+        if (support == null) {
+            return;
+        }
+        cost += support.cost;
+        places += support.places;
+        if (places > availablePlaces) {
+            return;
+        }
+        Node result = new Node(dest, places);
+        relax(result, cost, arrivalYaw(from, dest, entry.yaw, eyeHeight), goal, best, queue);
+    }
+
+    private static void tryPillar(CalculationContext context, Entry entry, BlockPos from,
+                                  int minX, int maxX, int minZ, int maxZ, int minY, int maxY, BlockPos goal,
+                                  int availablePlaces, double eyeHeight, Map<Node, Double> best,
+                                  PriorityQueue<Entry> queue) {
+        BlockPos dest = from.above();
+        if (dest.getX() < minX || dest.getX() > maxX || dest.getZ() < minZ || dest.getZ() > maxZ
+                || dest.getY() < minY || dest.getY() > maxY) {
+            return;
+        }
+        if (!context.bsi.worldContainsLoadedChunk(dest.getX(), dest.getZ())) {
+            return;
+        }
+        double cost = entry.cost + JUMP_ONE_BLOCK_COST + context.jumpPenalty;
+        for (BlockPos cell : new BlockPos[]{dest, dest.above()}) {
+            double breakTicks = MineCost.breakTicks(context, cell);
+            if (breakTicks >= COST_INF) {
+                return;
+            }
+            cost += breakTicks;
+        }
+        Support support = supportCost(context, from, false);
+        if (support == null) {
+            return;
+        }
+        cost += support.cost;
+        int places = entry.node.places + support.places;
+        if (places > availablePlaces) {
+            return;
+        }
+        Node result = new Node(dest, places);
+        relax(result, cost, arrivalYaw(from, dest, entry.yaw, eyeHeight), goal, best, queue);
+    }
+
+    private static Support supportCost(CalculationContext context, BlockPos supportPos, boolean belowOnly) {
+        BlockState state = context.bsi.get0(supportPos);
+        if (!state.getFluidState().isEmpty()) {
+            return null;
+        }
+        if (!state.getCollisionShape(context.world, supportPos).isEmpty()) {
+            return new Support(0, 0);
+        }
+        if (belowOnly) {
+            return null;
+        }
+        if (!state.canBeReplaced()) {
+            return null;
+        }
+        double cost = context.costOfPlacingAt(supportPos.getX(), supportPos.getY(), supportPos.getZ(), state);
+        if (cost >= COST_INF) {
+            return null;
+        }
+        return new Support(cost, 1);
+    }
+
+    private record Support(double cost, int places) {
+    }
+
+    private static void relax(Node node, double cost, float yaw, BlockPos goal, Map<Node, Double> best,
+                              PriorityQueue<Entry> queue) {
+        if (cost >= best.getOrDefault(node, Double.POSITIVE_INFINITY) - 1.0e-9) {
+            return;
+        }
+        best.put(node, cost);
+        queue.add(new Entry(cost, cost + heuristic(node.pos, goal), node, yaw));
+    }
+
+    private static double heuristic(BlockPos from, BlockPos to) {
+        int dx = Math.abs(from.getX() - to.getX());
+        int dz = Math.abs(from.getZ() - to.getZ());
+        // Deliberately ignores vertical movement: a fall can be cheaper than a walk, so charging
+        // each vertical block here would make the heuristic inadmissible.
+        return (dx + dz) * HORIZONTAL_COST;
+    }
+
+    private static float arrivalYaw(BlockPos from, BlockPos to, float startYaw, double eyeHeight) {
+        Vec3 eye = new Vec3(from.getX() + 0.5, from.getY() + eyeHeight, from.getZ() + 0.5);
+        Vec3 dest = new Vec3(to.getX() + 0.5, to.getY() + eyeHeight, to.getZ() + 0.5);
+        Rotation rotation = RotationUtils.calcRotationFromVec3d(eye, dest, new Rotation(startYaw, 0));
+        return rotation.getYaw();
+    }
+}
