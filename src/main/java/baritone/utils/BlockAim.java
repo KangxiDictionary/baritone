@@ -114,18 +114,6 @@ public final class BlockAim {
     }
 
     /**
-     * A planning-only variant: it does not let the block that happens to be under the crosshair
-     * override the best ray, because this is used to compare complete ways of mining a cluster.
-     */
-    public static Optional<Aim> plan(IPlayerContext ctx, Iterable<? extends BlockPos> blocks, double reach) {
-        Set<BlockPos> targets = new LinkedHashSet<>();
-        for (BlockPos block : blocks) {
-            targets.add(block);
-        }
-        return best(ctx, targets, reach, defaultCost(), null, 0, false, false);
-    }
-
-    /**
      * One line of sight that may require digging through non-target blocks first.
      * {@code chain} is the ordered list of solid blocks the ray passes through, including the
      * target blocks; {@code targets} is the subset of {@code chain} that the caller asked for.
@@ -135,9 +123,9 @@ public final class BlockAim {
 
     /**
      * All target-centred rays that can reach a target, allowing intervening blocks to be removed.
-     * Unlike {@link #plan(View, Collection, double)}, a non-target block does not terminate the
-     * ray: it is added to the chain when {@code canBreak} accepts it. An unbreakable block still
-     * terminates the ray, because nothing behind it can be reached.
+     * A non-target block does not terminate the ray: it is added to the chain when
+     * {@code canBreak} accepts it. An unbreakable block still terminates the ray, because nothing
+     * behind it can be reached.
      */
     public static List<Ray> raysThrough(View view, Collection<BlockPos> blocks, double reach, Predicate<BlockPos> canBreak) {
         Set<BlockPos> targetSet = new LinkedHashSet<>(blocks);
@@ -224,40 +212,6 @@ public final class BlockAim {
             }
             distance = next;
         }
-    }
-
-    /**
-     * Planning variant for an arbitrary stand position. It only uses block-centre rotations and
-     * the same ray walk as live aiming, which is accurate enough for ordering rounds without
-     * running full per-block reachability for every hypothetical stand.
-     */
-    public static Optional<Aim> plan(View view, Collection<BlockPos> blocks, double reach) {
-        Set<BlockPos> targets = new LinkedHashSet<>(blocks);
-        Aim best = null;
-        int bestCount = -1;
-        double bestCost = Double.POSITIVE_INFINITY;
-        for (BlockPos block : targets) {
-            Vec3 center = new Vec3(block.getX() + 0.5, block.getY() + 0.5, block.getZ() + 0.5);
-            if (view.eye().distanceToSqr(center) > reach * reach) {
-                continue;
-            }
-            Rotation rotation = RotationUtils.calcRotationFromVec3d(view.eye(), center, view.rotation());
-            List<BlockPos> hits = targetsOnRay(view.eye(), view.world(), rotation, reach, targets);
-            if (hits.isEmpty()) {
-                continue;
-            }
-            int count = hits.size();
-            double cost = turnCost(view.rotation(), rotation);
-            if (count > bestCount || (count == bestCount
-                    && (cost < bestCost - COST_EPSILON
-                    || (Math.abs(cost - bestCost) <= COST_EPSILON
-                    && (best == null || better(view.eye(), block, best.pos())))))) {
-                best = new Aim(hits.get(0), rotation, List.copyOf(hits));
-                bestCount = count;
-                bestCost = cost;
-            }
-        }
-        return Optional.ofNullable(best);
     }
 
     public static Optional<Aim> best(IPlayerContext ctx, Iterable<? extends BlockPos> blocks, double reach, Cost cost) {

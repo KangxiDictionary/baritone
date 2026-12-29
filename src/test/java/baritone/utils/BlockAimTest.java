@@ -90,12 +90,10 @@ public class BlockAimTest {
                 return 384;
             }
         };
-        Optional<BlockAim.Aim> aim = BlockAim.plan(
+        List<BlockAim.Ray> rays = BlockAim.raysThrough(
                 new BlockAim.View(new Vec3(0.5, 1.5, 0.5), new Rotation(0, 0), world),
-                List.of(first, second), 6);
-        assertTrue(aim.isPresent());
-        assertEquals(2, aim.get().targets().size());
-        assertEquals(first, aim.get().pos());
+                List.of(first, second), 6, pos -> true);
+        assertTrue(rays.stream().anyMatch(ray -> ray.targets().size() == 2 && ray.targets().get(0).equals(first)));
     }
 
     private static BlockGetter world(Map<BlockPos, BlockState> states) {
