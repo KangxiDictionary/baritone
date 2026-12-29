@@ -70,6 +70,10 @@ public final class MineCost {
             // protection lists. A grass-like block can still be on the "do not break" list.
             return COST_INF;
         }
+        if (ticks == 0) {
+            // Walk-through blocks are not mined at all (neither in survival nor in creative).
+            return 0;
+        }
         if (isCreative(context)) {
             // Creative removes any block it is allowed to remove as soon as the attack key is held.
             // Keep the same protection/unbreakable checks as survival, but do not charge tool speed

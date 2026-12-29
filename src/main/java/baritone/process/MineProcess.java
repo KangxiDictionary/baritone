@@ -85,7 +85,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private static final double DROP_STABLE_DISTANCE_SQ = 0.05D * 0.05D;
     /** How long to spend walking to the drops of a vein. */
     private static final long COLLECT_WALK_MS = 4000L;
-    /** Sprinting speed, used only for the direct-vs-walk heuristic. */
+    /** Sprinting speed, used only for the estimated walk to remaining targets. */
     private static final double WALK_BLOCKS_PER_TICK = 5.612 / 20.0;
     private static final double WALK_DETOUR_FACTOR = 1.2;
     /** Extra estimated flight time for each target left for a later round. */
@@ -111,6 +111,12 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
      * still and aiming through a few blocks is just a standing position with a zero walk cost.
      */
     private PlannedRound currentRound;
+    /**
+     * True after a path to {@link #currentRound}'s stand has been requested. Until that path ends
+     * and the player is actually standing on the ground at the stand, a momentary feet coordinate
+     * (for example at the top of a pillar jump) must not be treated as arrival.
+     */
+    private boolean travelingToRoundStand;
     /** Planned stands the actual pathfinder could not reach in this cluster. */
     private final Set<BlockPos> rejectedStands = new HashSet<>();
     /** Tick of the last "planner has no local answer" message. */
@@ -130,6 +136,9 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     }
     /** One candidate ray for a round, with its cost broken down so the planner can compare rays. */
     private record RayChoice(BlockAim.Ray ray, double turnTicks, double targetTicks, double clearTicks, int progress) {
+    }
+    /** A stand candidate plus the cheap estimates used to pick a few stands to evaluate exactly. */
+    private record StandCandidate(BlockPos pos, double accessCost, double aimDistanceSq) {
     }
     private volatile List<BlockPos> renderActiveTargets = List.of();
     private volatile List<BlockPos> renderPendingTargets = List.of();
@@ -202,6 +211,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                     logDirect("Could not reach planned mining stand " + stand.toShortString() + "; trying another stand");
                 }
                 currentRound = null;
+                travelingToRoundStand = false;
             } else if (!targetPool.known().isEmpty() && Baritone.settings().blacklistClosestOnFailure.value) {
                 logDirect("Unable to find any path to " + filter + ", blacklisting presumably unreachable closest instance...");
                 if (Baritone.settings().notificationOnMineFail.value) {
@@ -252,11 +262,14 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (veinActive && !veinRemaining.isEmpty() && (currentRound != null || seedTick >= fallbackUntilTick)) {
             // The planner already accepted "stay here and dig through the grass" as a normal
             // round. There is no approach lock: if the current stand runs out of rays, replan.
+            boolean legit = Baritone.settings().legitMine.value;
             for (int attempt = 0; attempt < 2; attempt++) {
                 if (currentRound == null || rejectedStands.contains(currentRound.stand())) {
                     currentRound = planNextRound(veinRemaining);
+                    travelingToRoundStand = currentRound != null && !currentRound.stand().equals(ctx.playerFeet());
                 }
                 if (currentRound == null) {
+                    travelingToRoundStand = false;
                     if (remainingTargetsUnbreakable()) {
                         abandonRemainingTargets();
                         return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
@@ -272,15 +285,36 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                     break;
                 }
                 if (!currentRound.stand().equals(ctx.playerFeet())) {
-                    boolean legit = Baritone.settings().legitMine.value;
+                    travelingToRoundStand = true;
                     return new PathingCommand(new GoalBlock(currentRound.stand()),
                             legit ? PathingCommandType.FORCE_REVALIDATE_GOAL_AND_PATH : PathingCommandType.REVALIDATE_GOAL_AND_PATH);
+                }
+                if (!arrivedAtRoundStand()) {
+                    if (baritone.getPathingBehavior().isPathing()) {
+                        // The feet block matched the stand while the path was still finishing
+                        // (jump apex, pillar, edge of a fall). Let the path finish; do not switch
+                        // to mining and pause it halfway.
+                        return new PathingCommand(new GoalBlock(currentRound.stand()),
+                                legit ? PathingCommandType.FORCE_REVALIDATE_GOAL_AND_PATH : PathingCommandType.REVALIDATE_GOAL_AND_PATH);
+                    }
+                    // The path already ended in mid-air (for example MovementAscend succeeds at
+                    // the jump apex). Hold still until gravity puts us on the stand.
+                    return new PathingCommand(null, PathingCommandType.REQUEST_PAUSE);
                 }
                 Optional<BlockAim.Ray> ray = findMiningRay();
                 if (ray.isEmpty()) {
                     // This stand no longer has a target it can reach, even through breakable
-                    // blocks. Ask the planner for the next round instead of abandoning the vein.
+                    // blocks. If the round still has live targets, reject the stand instead of
+                    // replanning the same position every tick; if the round simply ran out of
+                    // targets, keep the stand and plan the next batch.
+                    boolean hadLiveTarget = currentRound.targets().stream()
+                            .anyMatch(pos -> targetStillValid(pos) && baritone.bsi.worldContainsLoadedChunk(pos.getX(), pos.getZ()));
+                    BlockPos stand = currentRound.stand();
+                    if (hadLiveTarget && rejectedStands.add(stand)) {
+                        logDirect("Planned mining stand " + stand.toShortString() + " cannot reach its targets from here; trying another stand");
+                    }
                     currentRound = null;
+                    travelingToRoundStand = false;
                     continue;
                 }
                 if (!isSafeToCancel) {
@@ -413,6 +447,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         veinRemaining.addAll(best);
         roundMined.clear();
         currentRound = null;
+        travelingToRoundStand = false;
         rejectedStands.clear();
         fallbackUntilTick = 0;
         aimTarget = null;
@@ -470,7 +505,11 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             return null;
         }
 
-        PlannedRound current = evaluateRound(feet, 0, currentRotation, planTargets, context, reach);
+        // Do not build a round around a mid-air position: a jump apex can share the same feet
+        // block as a solid stand, and the "stand" would disappear as soon as the player lands.
+        PlannedRound current = ctx.player().onGround() && !rejectedStands.contains(feet)
+                ? evaluateRound(feet, 0, currentRotation, planTargets, context, reach)
+                : null;
         double currentScore = current == null || current.targets().isEmpty()
                 ? Double.POSITIVE_INFINITY
                 : scoreRound(current, planTargets, context, reach);
@@ -481,12 +520,14 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         // Generate stands around every target in this batch. Limiting this to the nearest few
         // targets hid elevated or far targets from the walk search until the near ones were gone.
         List<BlockPos> orderedTargets = new ArrayList<>(planTargets);
-        List<BlockPos> stands = candidateStances(orderedTargets, feet, context, reach, availablePlaces);
+        List<BlockPos> stands = candidateStances(orderedTargets, feet, context, reach, availablePlaces, targets);
         stands.remove(feet);
         // Evaluate every candidate stand with an actual local route search. The route search is
         // shared across all candidates and is only a cost calculation; nothing is executed until
         // the winning round is picked.
-        Map<BlockPos, MineWalk.Result> walks = stands.isEmpty() ? Map.of() : MineWalk.findMany(context, feet, stands);
+        Map<BlockPos, MineWalk.Result> walks = stands.isEmpty()
+                ? Map.of()
+                : MineWalk.findMany(context, feet, stands, targets);
         for (BlockPos stand : stands) {
             MineWalk.Result walk = walks.get(stand);
             if (walk == null) {
@@ -521,6 +562,39 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                     + " chosen=" + describeRound(chosen, chosen == current ? currentScore : bestScore));
         }
         return chosen;
+    }
+
+    /**
+     * True only when the player is genuinely standing at the round's stand. A feet coordinate that
+     * happens to equal the stand while the player is airborne (jump apex, pillaring, falling past
+     * the block) is not arrival.
+     */
+    private boolean arrivedAtRoundStand() {
+        if (currentRound == null) {
+            return false;
+        }
+        boolean arrived = arrivedAtStand(
+                ctx.playerFeet(),
+                currentRound.stand(),
+                ctx.player().onGround(),
+                travelingToRoundStand,
+                baritone.getPathingBehavior().isPathing()
+        );
+        if (arrived) {
+            travelingToRoundStand = false;
+        }
+        return arrived;
+    }
+
+    static boolean arrivedAtStand(BlockPos playerFeet, BlockPos stand, boolean onGround,
+                                  boolean travelPending, boolean pathing) {
+        if (!stand.equals(playerFeet) || !onGround) {
+            return false;
+        }
+        // If this stand was chosen while the player was already standing there, an unrelated old
+        // path may still be active; pausing it is fine. After a real walk, wait for that walk to
+        // finish so the player is centered and every movement (including pillar placement) is done.
+        return !travelPending || !pathing;
     }
 
     private static String describeRound(PlannedRound round, double score) {
@@ -653,9 +727,9 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     }
 
     /**
-     * The ray the live miner should aim at this tick. It uses the whole live vein as targets, not
-     * only the subset the plan assigned to this stand: if another target became reachable while
-     * standing here, mining it is still progress.
+     * The ray the live miner should aim at this tick. It uses the targets assigned to the current
+     * round, filtered against the live world, so a block that disappeared while walking is not
+     * aimed at. Newly discovered targets are picked up by the next round.
      */
     private Optional<BlockAim.Ray> findMiningRay() {
         if (currentRound == null) {
@@ -690,12 +764,13 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
      * because the planner evaluates it separately.
      */
     private List<BlockPos> candidateStances(Collection<BlockPos> targets, BlockPos from,
-                                            CalculationContext context, double reach, int availablePlaces) {
+                                            CalculationContext context, double reach, int availablePlaces,
+                                            Collection<BlockPos> protectedTargets) {
         Set<BlockPos> candidates = new LinkedHashSet<>();
         List<List<BlockPos>> perTargetStands = new ArrayList<>();
         double eyeHeight = ctx.player().getEyeHeight();
         for (BlockPos target : targets) {
-            List<BlockPos> perTarget = new ArrayList<>();
+            List<StandCandidate> perTarget = new ArrayList<>();
             for (int dx = -4; dx <= 4; dx++) {
                 for (int dz = -4; dz <= 4; dz++) {
                     if (dx * dx + dz * dz > 20) {
@@ -711,19 +786,38 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                             continue;
                         }
                         Vec3 eye = new Vec3(feet.getX() + 0.5, feet.getY() + eyeHeight, feet.getZ() + 0.5);
-                        if (BlockAim.eyeToBlockDistanceSq(eye, target) > reach * reach) {
+                        double aimDistanceSq = BlockAim.eyeToBlockDistanceSq(eye, target);
+                        if (aimDistanceSq > reach * reach) {
                             continue;
                         }
-                        if (!standCandidate(feet, context, targets, availablePlaces)) {
+                        double accessCost = standAccessCost(feet, context, protectedTargets, availablePlaces);
+                        if (Double.isNaN(accessCost)) {
                             continue;
                         }
-                        perTarget.add(feet);
+                        perTarget.add(new StandCandidate(feet, accessCost, aimDistanceSq));
                     }
                 }
             }
-            perTarget.sort(Comparator.comparingDouble(pos -> distanceSq(from, pos)));
-            if (!perTarget.isEmpty()) {
-                perTargetStands.add(perTarget);
+            if (perTarget.isEmpty()) {
+                continue;
+            }
+            // Prefer stands that are already open (no tunnel block, no support placement). Within
+            // those, take a mix of the closest stands to the player and the closest stands to the
+            // target: the first keeps walking short, the second avoids missing a clear shot because
+            // four tunnel-through blocks happened to be nearer to the player. Only when fewer than
+            // STANDS_PER_TARGET open stands exist do we fill with tunnels/unsupported stands.
+            List<StandCandidate> ready = new ArrayList<>();
+            List<StandCandidate> blocked = new ArrayList<>();
+            for (StandCandidate candidate : perTarget) {
+                (candidate.accessCost() <= 1.0e-9 ? ready : blocked).add(candidate);
+            }
+            List<BlockPos> chosen = new ArrayList<>();
+            addDiverseCandidates(chosen, ready, from);
+            if (chosen.size() < STANDS_PER_TARGET) {
+                addDiverseCandidates(chosen, blocked, from);
+            }
+            if (!chosen.isEmpty()) {
+                perTargetStands.add(chosen);
             }
         }
         // Take the nearest stand of every target first, then the second nearest of every target,
@@ -745,32 +839,64 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         return result;
     }
 
+    private static void addDiverseCandidates(List<BlockPos> out, List<StandCandidate> pool, BlockPos from) {
+        if (pool.isEmpty() || out.size() >= STANDS_PER_TARGET) {
+            return;
+        }
+        List<StandCandidate> byPlayer = new ArrayList<>(pool);
+        byPlayer.sort(Comparator.comparingDouble(candidate -> distanceSq(from, candidate.pos())));
+        List<StandCandidate> byAim = new ArrayList<>(pool);
+        byAim.sort(Comparator.comparingDouble(StandCandidate::aimDistanceSq));
+        int playerIndex = 0;
+        int aimIndex = 0;
+        boolean takePlayer = true;
+        while (out.size() < STANDS_PER_TARGET && (playerIndex < byPlayer.size() || aimIndex < byAim.size())) {
+            StandCandidate next;
+            if (takePlayer && playerIndex < byPlayer.size()) {
+                next = byPlayer.get(playerIndex++);
+            } else if (!takePlayer && aimIndex < byAim.size()) {
+                next = byAim.get(aimIndex++);
+            } else if (playerIndex < byPlayer.size()) {
+                next = byPlayer.get(playerIndex++);
+            } else {
+                next = byAim.get(aimIndex++);
+            }
+            takePlayer = !takePlayer;
+            if (!out.contains(next.pos())) {
+                out.add(next.pos());
+            }
+        }
+    }
+
     /**
      * A candidate stand is only rejected for hard reasons: protected/bedrock cells, a liquid, or
-     * standing on a block that is itself a target. Missing air or missing support is a cost (dig
-     * or place), not a rejection.
+     * standing on a block that is itself a live target. Missing air or missing support is a cost
+     * (dig or place), not a rejection. The returned access cost is only a ranking hint; the real
+     * route cost is computed by {@link MineWalk}.
      */
-    private boolean standCandidate(BlockPos feet, CalculationContext context, Collection<BlockPos> targets,
+    private double standAccessCost(BlockPos feet, CalculationContext context, Collection<BlockPos> protectedTargets,
                                    int availablePlaces) {
         if (blacklist.contains(feet) || rejectedStands.contains(feet)
                 || !baritone.bsi.worldContainsLoadedChunk(feet.getX(), feet.getZ())) {
-            return false;
+            return Double.NaN;
         }
-        if (targets.contains(feet) || targets.contains(feet.above()) || targets.contains(feet.below())) {
-            return false;
+        if (protectedTargets.contains(feet) || protectedTargets.contains(feet.above())
+                || protectedTargets.contains(feet.below())) {
+            return Double.NaN;
         }
-        if (MineCost.breakTicks(context, feet) >= COST_INF
-                || MineCost.breakTicks(context, feet.above()) >= COST_INF) {
-            return false;
+        double breakFeet = MineCost.breakTicks(context, feet);
+        double breakAbove = MineCost.breakTicks(context, feet.above());
+        if (breakFeet >= COST_INF || breakAbove >= COST_INF) {
+            return Double.NaN;
         }
         BlockState below = context.bsi.get0(feet.below());
         if (!below.getFluidState().isEmpty()) {
-            return false;
+            return Double.NaN;
         }
         if (!below.getCollisionShape(context.world, feet.below()).isEmpty()) {
-            return true;
+            return breakFeet + breakAbove;
         }
-        return availablePlaces > 0 && below.canBeReplaced();
+        return availablePlaces > 0 && below.canBeReplaced() ? breakFeet + breakAbove + 1.0 : Double.NaN;
     }
 
     private BlockAim.View viewAt(BlockPos stand, Rotation rotation) {
@@ -835,6 +961,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     private void abandonRemainingTargets() {
         if (!veinActive || veinRemaining.isEmpty()) {
             currentRound = null;
+            travelingToRoundStand = false;
             return;
         }
         int abandoned = veinRemaining.size();
@@ -854,6 +981,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         veinRemaining.clear();
         veinActive = false;
         currentRound = null;
+        travelingToRoundStand = false;
         rejectedStands.clear();
         updateRenderTargets();
         if (minedSomething) {
@@ -1005,6 +1133,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             roundMined.clear();
             veinActive = true;
             currentRound = null;
+            travelingToRoundStand = false;
         }
         // Add to the live round rather than replacing it. A target broken out of order (for
         // example a log found by the path executor or a nearby scan before the flood fill saw it)
@@ -1016,6 +1145,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         if (veinRemaining.isEmpty()) {
             veinActive = false;
             currentRound = null;
+            travelingToRoundStand = false;
             rejectedStands.clear();
             beginCollect(now);
         }
@@ -1178,6 +1308,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
             if (veinRemaining.isEmpty()) {
                 veinActive = false;
                 currentRound = null;
+                travelingToRoundStand = false;
                 rejectedStands.clear();
                 beginCollect(now);
             }
@@ -1609,6 +1740,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         this.veinRemaining.clear();
         this.veinActive = false;
         this.currentRound = null;
+        this.travelingToRoundStand = false;
         this.rejectedStands.clear();
         this.fallbackUntilTick = 0;
         this.lastNoPlanLogTick = -200;
