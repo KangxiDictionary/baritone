@@ -28,7 +28,7 @@ import net.minecraft.world.phys.Vec3;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -88,18 +88,27 @@ final class MineWalk {
         if (goals.isEmpty()) {
             return Map.of();
         }
-        List<BlockPos> goalList = new java.util.ArrayList<>(goals);
-        Set<BlockPos> remainingGoals = new HashSet<>(goalList);
+        // Start can itself be one of the candidate stands. Record that zero-cost route up front
+        // and drop it from the target set: keeping it in the heuristic would make every node
+        // near the start look cheap and starve the search for the other stands.
+        Map<BlockPos, Result> results = new HashMap<>();
+        Set<BlockPos> remainingGoals = new LinkedHashSet<>(goals);
+        float startYaw = context.baritone.getPlayerContext().playerRotations().getYaw();
+        if (remainingGoals.remove(start)) {
+            results.put(start, new Result(0, 0, startYaw));
+            if (remainingGoals.isEmpty()) {
+                return results;
+            }
+        }
         int availablePlaces = Math.min(MineCost.availablePlaceBlocks(context.baritone.getPlayerContext()), MAX_PLACES);
         double eyeHeight = context.baritone.getPlayerContext().player().getEyeHeight();
-        float startYaw = context.baritone.getPlayerContext().playerRotations().getYaw();
         int minX = start.getX();
         int maxX = start.getX();
         int minZ = start.getZ();
         int maxZ = start.getZ();
         int minY = start.getY();
         int maxY = start.getY();
-        for (BlockPos goal : goalList) {
+        for (BlockPos goal : remainingGoals) {
             minX = Math.min(minX, goal.getX());
             maxX = Math.max(maxX, goal.getX());
             minZ = Math.min(minZ, goal.getZ());
@@ -118,9 +127,8 @@ final class MineWalk {
         Map<Node, Double> best = new HashMap<>();
         best.put(startNode, 0.0);
         PriorityQueue<Entry> queue = new PriorityQueue<>(Comparator.comparingDouble(Entry::estimate));
-        queue.add(new Entry(0, heuristic(start, goalList), startNode, startYaw));
+        queue.add(new Entry(0, heuristic(start, remainingGoals), startNode, startYaw));
         int expansions = 0;
-        Map<BlockPos, Result> results = new HashMap<>();
 
         while (!queue.isEmpty() && expansions++ < MAX_EXPANSIONS && !remainingGoals.isEmpty()) {
             Entry entry = queue.poll();
@@ -143,17 +151,17 @@ final class MineWalk {
                         continue;
                     }
                     tryMove(context, entry, pos, pos.getX() + dir[0], pos.getY() + dy, pos.getZ() + dir[1],
-                            minX, maxX, minZ, maxZ, minY, maxY, goalList, availablePlaces, eyeHeight, best, queue);
+                            minX, maxX, minZ, maxZ, minY, maxY, remainingGoals, availablePlaces, eyeHeight, best, queue);
                 }
             }
             // Pillar straight up: place a block in the feet cell and jump on it.
-            tryPillar(context, entry, pos, minX, maxX, minZ, maxZ, minY, maxY, goalList, availablePlaces, eyeHeight, best, queue);
+            tryPillar(context, entry, pos, minX, maxX, minZ, maxZ, minY, maxY, remainingGoals, availablePlaces, eyeHeight, best, queue);
         }
         return results;
     }
 
     private static void tryMove(CalculationContext context, Entry entry, BlockPos from, int x, int y, int z,
-                                int minX, int maxX, int minZ, int maxZ, int minY, int maxY, List<BlockPos> goals,
+                                int minX, int maxX, int minZ, int maxZ, int minY, int maxY, Set<BlockPos> goals,
                                 int availablePlaces, double eyeHeight, Map<Node, Double> best,
                                 PriorityQueue<Entry> queue) {
         BlockPos dest = new BlockPos(x, y, z);
@@ -210,7 +218,7 @@ final class MineWalk {
     }
 
     private static void tryPillar(CalculationContext context, Entry entry, BlockPos from,
-                                  int minX, int maxX, int minZ, int maxZ, int minY, int maxY, List<BlockPos> goals,
+                                  int minX, int maxX, int minZ, int maxZ, int minY, int maxY, Set<BlockPos> goals,
                                   int availablePlaces, double eyeHeight, Map<Node, Double> best,
                                   PriorityQueue<Entry> queue) {
         BlockPos dest = from.above();
@@ -266,7 +274,7 @@ final class MineWalk {
     private record Support(double cost, int places) {
     }
 
-    private static void relax(Node node, double cost, float yaw, List<BlockPos> goals, Map<Node, Double> best,
+    private static void relax(Node node, double cost, float yaw, Set<BlockPos> goals, Map<Node, Double> best,
                               PriorityQueue<Entry> queue) {
         if (cost >= best.getOrDefault(node, Double.POSITIVE_INFINITY) - 1.0e-9) {
             return;
@@ -275,14 +283,16 @@ final class MineWalk {
         queue.add(new Entry(cost, cost + heuristic(node.pos, goals), node, yaw));
     }
 
-    private static double heuristic(BlockPos from, List<BlockPos> goals) {
+    static double heuristic(BlockPos from, Collection<BlockPos> goals) {
         double best = Double.POSITIVE_INFINITY;
         for (BlockPos to : goals) {
             int dx = Math.abs(from.getX() - to.getX());
             int dz = Math.abs(from.getZ() - to.getZ());
-            // Deliberately ignores vertical movement: a fall can be cheaper than a walk, so charging
-            // each vertical block here would make the heuristic inadmissible.
-            best = Math.min(best, (dx + dz) * HORIZONTAL_COST);
+            // Horizontal walking is charged at its cheapest (sprinting) rate. Upward movement costs
+            // at least one jump per block (pillaring is the cheapest way up); falling is free in
+            // this lower bound, because charging for it could overestimate a route that drops down.
+            int up = Math.max(0, to.getY() - from.getY());
+            best = Math.min(best, (dx + dz) * HORIZONTAL_COST + up * JUMP_ONE_BLOCK_COST);
         }
         return best;
     }

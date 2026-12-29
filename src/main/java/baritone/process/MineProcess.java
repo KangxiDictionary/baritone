@@ -93,14 +93,11 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     /** Do not walk for a predicted gain smaller than this (keeps two equal stands from flapping). */
     private static final double PLAN_HYSTERESIS = 2.0;
     /** Targets planned in one batch; a larger vein is planned again after this batch is done. */
-    private static final int DIRECT_PLAN_MAX_TARGETS = 32;
-    /** Only this many nearest targets are considered when generating stands for the next round. */
-    private static final int NEXT_ROUND_TARGETS = 6;
+    private static final int PLAN_MAX_TARGETS = 32;
     /** Per-target stand candidates kept for planning. */
     private static final int STANDS_PER_TARGET = 4;
     /** Total candidate stands evaluated in one planning pass. */
     private static final int MAX_STAND_CANDIDATES = 64;
-    /** Only this many best-scoring stands pay for the local walk search. */
     /** Cap on greedy aim changes in a single planned round. */
     private static final int MAX_AIMS_PER_ROUND = 32;
 
@@ -442,9 +439,9 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
      * <p>
      * The score is the estimated time to finish the whole set: this round's walk, aim and break
      * time, plus the break time of the remaining targets, a small setup allowance per remaining
-     * target, and the walk to the nearest remaining target. Candidate stands are first ranked with
-     * a cheap distance estimate; only the best few pay for the local walk search. That keeps this
-     * a bounded local search instead of a full pathfinder call for every block.
+     * target, and the walk to the nearest remaining target. Every candidate stand pays for a real
+     * local route search; the current stand is evaluated directly and never passed to the walk
+     * search as a goal, so it cannot poison the route search for the other candidates.
      */
     private PlannedRound planNextRound(Set<BlockPos> targets) {
         if (targets.isEmpty()) {
@@ -460,7 +457,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         sortedTargets.sort(Comparator.comparingDouble(feet::distSqr));
         Set<BlockPos> planTargets = new LinkedHashSet<>();
         for (BlockPos pos : sortedTargets) {
-            if (planTargets.size() >= DIRECT_PLAN_MAX_TARGETS) {
+            if (planTargets.size() >= PLAN_MAX_TARGETS) {
                 break;
             }
             if (targetStillValid(pos)
@@ -481,19 +478,15 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
         double bestScore = currentScore;
 
         int availablePlaces = MineCost.availablePlaceBlocks(ctx);
-        // Only generate stands around the nearest slice of targets. The remaining targets are
-        // still known and will be considered by a later round; scanning all of them every time
-        // is what made the planner expensive.
+        // Generate stands around every target in this batch. Limiting this to the nearest few
+        // targets hid elevated or far targets from the walk search until the near ones were gone.
         List<BlockPos> orderedTargets = new ArrayList<>(planTargets);
-        int nextCount = Math.min(NEXT_ROUND_TARGETS, orderedTargets.size());
-        List<BlockPos> stands = candidateStances(orderedTargets.subList(0, nextCount), feet, context, reach, availablePlaces);
-        if (stands.isEmpty() && nextCount < orderedTargets.size()) {
-            stands = candidateStances(orderedTargets, feet, context, reach, availablePlaces);
-        }
+        List<BlockPos> stands = candidateStances(orderedTargets, feet, context, reach, availablePlaces);
+        stands.remove(feet);
         // Evaluate every candidate stand with an actual local route search. The route search is
         // shared across all candidates and is only a cost calculation; nothing is executed until
         // the winning round is picked.
-        Map<BlockPos, MineWalk.Result> walks = MineWalk.findMany(context, feet, stands);
+        Map<BlockPos, MineWalk.Result> walks = stands.isEmpty() ? Map.of() : MineWalk.findMany(context, feet, stands);
         for (BlockPos stand : stands) {
             MineWalk.Result walk = walks.get(stand);
             if (walk == null) {
@@ -513,11 +506,34 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
 
         // Hysteresis: do not walk for a gain that is within estimation noise. This also keeps the
         // player from oscillating between two nearly equal stands when the look buffer moves.
+        PlannedRound chosen;
         if (current != null && !current.targets().isEmpty()
                 && currentScore <= bestScore + PLAN_HYSTERESIS) {
-            return current;
+            chosen = current;
+        } else {
+            chosen = best;
         }
-        return best;
+        if (Baritone.settings().chatDebug.value) {
+            logDebug("Mine plan: targets=" + planTargets.size()
+                    + " stands=" + stands.size()
+                    + " routes=" + walks.size()
+                    + " current=" + describeRound(current, currentScore)
+                    + " chosen=" + describeRound(chosen, chosen == current ? currentScore : bestScore));
+        }
+        return chosen;
+    }
+
+    private static String describeRound(PlannedRound round, double score) {
+        if (round == null) {
+            return "none";
+        }
+        return round.stand().toShortString()
+                + " score=" + String.format(Locale.ROOT, "%.1f", score)
+                + " targets=" + round.targets().size()
+                + " walk=" + String.format(Locale.ROOT, "%.1f", round.walkTicks())
+                + " turn=" + String.format(Locale.ROOT, "%.1f", round.turnTicks())
+                + " mine=" + String.format(Locale.ROOT, "%.1f", round.mineTicks())
+                + " clear=" + String.format(Locale.ROOT, "%.1f", round.clearTicks());
     }
 
     /**
@@ -665,14 +681,18 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
     }
 
     /**
-     * Feet positions that can reach a target and are worth a walk search. The old version only
-     * tried the nine cells around the target and its column above; this walks outward up to four
-     * blocks horizontally and includes stands below a floating target. A stand does not have to
-     * be air in advance: the tunnel cost is paid when the walk search carves it.
+     * Feet positions that can reach a target and are worth a walk search. This walks outward up to
+     * four blocks horizontally and includes stands below a floating target. A stand does not have
+     * to be air in advance: the tunnel cost is paid when the walk search carves it.
+     * <p>
+     * Candidates are selected round-robin across all targets so a far or elevated target gets
+     * stands even when nearby targets have many cheap options. The current stand is omitted here
+     * because the planner evaluates it separately.
      */
     private List<BlockPos> candidateStances(Collection<BlockPos> targets, BlockPos from,
                                             CalculationContext context, double reach, int availablePlaces) {
         Set<BlockPos> candidates = new LinkedHashSet<>();
+        List<List<BlockPos>> perTargetStands = new ArrayList<>();
         double eyeHeight = ctx.player().getEyeHeight();
         for (BlockPos target : targets) {
             List<BlockPos> perTarget = new ArrayList<>();
@@ -686,7 +706,7 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                     // same reach also permits stands up to three levels above it.
                     for (int dy = -6; dy <= 3; dy++) {
                         BlockPos feet = target.offset(dx, dy, dz);
-                        if (blacklist.contains(feet) || rejectedStands.contains(feet)
+                        if (feet.equals(from) || blacklist.contains(feet) || rejectedStands.contains(feet)
                                 || !baritone.bsi.worldContainsLoadedChunk(feet.getX(), feet.getZ())) {
                             continue;
                         }
@@ -702,15 +722,26 @@ public final class MineProcess extends BaritoneProcessHelper implements IMinePro
                 }
             }
             perTarget.sort(Comparator.comparingDouble(pos -> distanceSq(from, pos)));
-            for (int i = 0; i < Math.min(STANDS_PER_TARGET, perTarget.size()); i++) {
-                candidates.add(perTarget.get(i));
+            if (!perTarget.isEmpty()) {
+                perTargetStands.add(perTarget);
+            }
+        }
+        // Take the nearest stand of every target first, then the second nearest of every target,
+        // and so on until the budget is spent. This keeps every target represented instead of
+        // filling the budget with many stands around the targets closest to the player.
+        for (int rank = 0; rank < STANDS_PER_TARGET && candidates.size() < MAX_STAND_CANDIDATES; rank++) {
+            for (List<BlockPos> perTarget : perTargetStands) {
+                if (rank >= perTarget.size()) {
+                    continue;
+                }
+                candidates.add(perTarget.get(rank));
+                if (candidates.size() >= MAX_STAND_CANDIDATES) {
+                    break;
+                }
             }
         }
         List<BlockPos> result = new ArrayList<>(candidates);
         result.sort(Comparator.comparingDouble(pos -> distanceSq(from, pos)));
-        if (result.size() > MAX_STAND_CANDIDATES) {
-            result = new ArrayList<>(result.subList(0, MAX_STAND_CANDIDATES));
-        }
         return result;
     }
 

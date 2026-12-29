@@ -70,6 +70,13 @@ public final class MineCost {
             // protection lists. A grass-like block can still be on the "do not break" list.
             return COST_INF;
         }
+        if (isCreative(context)) {
+            // Creative removes any block it is allowed to remove as soon as the attack key is held.
+            // Keep the same protection/unbreakable checks as survival, but do not charge tool speed
+            // or hardness; only the per-block handling penalty distinguishes clearing one block
+            // from clearing another.
+            return ticks >= COST_INF ? COST_INF : context.breakBlockAdditionalCost;
+        }
         return ticks;
     }
 
@@ -82,7 +89,7 @@ public final class MineCost {
      * Whether the player owns a tool that can make this block drop.
      */
     public static boolean canHarvest(BlockState state, CalculationContext context) {
-        if (!state.requiresCorrectToolForDrops()) {
+        if (!state.requiresCorrectToolForDrops() || isCreative(context)) {
             return true;
         }
         IPlayerContext ctx = context.baritone.getPlayerContext();
@@ -99,6 +106,10 @@ public final class MineCost {
         }
         ItemStack selected = player.getInventory().getItem(slot);
         return !selected.isEmpty() && selected.isCorrectToolForDrops(state);
+    }
+
+    private static boolean isCreative(CalculationContext context) {
+        return context.baritone.getPlayerContext().playerController().getGameType().isCreative();
     }
 
     /**
