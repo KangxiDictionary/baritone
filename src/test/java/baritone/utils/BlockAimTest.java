@@ -168,4 +168,37 @@ public class BlockAimTest {
         assertEquals(2, rays.size());
         assertTrue(rays.stream().anyMatch(ray -> ray.targets().size() == 2));
     }
+
+    @Test
+    public void sampledRayFindsLowerClearanceAngleThanCentreRay() {
+        Map<BlockPos, BlockState> states = new HashMap<>();
+        BlockPos slab = new BlockPos(0, 1, 2);
+        BlockPos target = new BlockPos(0, 1, 3);
+        states.put(slab, Blocks.OAK_SLAB.defaultBlockState());
+        states.put(target, Blocks.STONE.defaultBlockState());
+        BlockAim.View view = new BlockAim.View(new Vec3(0.5, 1.2, 0.5), new Rotation(0, 0), world(states));
+
+        List<BlockAim.Ray> centreOnly = BlockAim.raysThrough(view, List.of(target), 6, pos -> true);
+        assertTrue(centreOnly.stream().allMatch(ray -> ray.chain().contains(slab)));
+
+        List<BlockAim.Ray> sampled = BlockAim.raysThroughSampled(view, List.of(target), 6, pos -> true);
+        assertTrue(sampled.stream().anyMatch(ray -> ray.targets().contains(target) && !ray.chain().contains(slab)));
+    }
+
+    @Test
+    public void sampledRayFindsAngleWhenCentreRayHitsProtectedSupport() {
+        Map<BlockPos, BlockState> states = new HashMap<>();
+        BlockPos support = new BlockPos(0, 1, 2);
+        BlockPos target = new BlockPos(0, 1, 3);
+        states.put(support, Blocks.OAK_SLAB.defaultBlockState());
+        states.put(target, Blocks.STONE.defaultBlockState());
+        BlockAim.View view = new BlockAim.View(new Vec3(0.5, 1.2, 0.5), new Rotation(0, 0), world(states));
+        java.util.function.Predicate<BlockPos> canBreak = pos -> !pos.equals(support);
+
+        // The centre ray runs into the protected support; the old single-ray API loses the target.
+        assertTrue(BlockAim.raysThrough(view, List.of(target), 6, canBreak).isEmpty());
+        // Sampling the visible face corners finds an angle that clears the support and hits the target.
+        List<BlockAim.Ray> sampled = BlockAim.raysThroughSampled(view, List.of(target), 6, canBreak);
+        assertTrue(sampled.stream().anyMatch(ray -> ray.targets().contains(target) && !ray.chain().contains(support)));
+    }
 }

@@ -64,6 +64,13 @@ public final class BlockBreakHelper {
             // we store and restore this value on the next tick to determine if we're breaking a block
             ctx.playerController().setHittingBlock(false);
         } else {
+            if (wasHitting) {
+                // The click was released (pause, target invalid, aim lost). Stop the vanilla
+                // destroy state too; previously only the first pause transition did this, so a
+                // deep pause (waiting for drops) could keep the old block-break action alive.
+                ctx.playerController().setHittingBlock(false);
+                ctx.playerController().resetBlockRemoving();
+            }
             wasHitting = false;
         }
     }

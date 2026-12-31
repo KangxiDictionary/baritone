@@ -255,6 +255,22 @@ public class PathExecutor implements IPathExecutor, Helper {
         return canCancel && flight == null; // movement is in progress, but if it reports cancellable, PathingBehavior is good to cut onto the next path
     }
 
+    /**
+     * Whether the movement that would execute on this tick is safe to pause before it runs.
+     * {@link #onTick()} reports the answer for the state at the end of the tick; using that value
+     * on the next tick is one tick stale (a movement that is just starting may already be
+     * airborne). This checks the movement currently being executed against the live player state.
+     */
+    public boolean safeToCancelNow() {
+        if (flight != null) {
+            return false;
+        }
+        if (pathPosition < 0 || pathPosition >= path.movements().size()) {
+            return true;
+        }
+        return path.movements().get(pathPosition).safeToCancel();
+    }
+
     private Pair<Double, BlockPos> closestPathPos(IPath path) {
         double best = -1;
         BlockPos bestPos = null;

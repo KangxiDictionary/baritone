@@ -41,6 +41,17 @@ import static baritone.api.pathing.movement.ActionCosts.COST_INF;
  */
 public final class MineCost {
 
+    /**
+     * Vanilla's {@code MultiPlayerGameMode} sets {@code destroyDelay = 5} after a block breaks and
+     * refuses to start progress on the next block while that counter runs down. A round that
+     * clears several leaves or tunnels through several blocks therefore pays this delay once per
+     * block; ignoring it made clearing look much cheaper than walking around and made the round
+     * planner happily dig through half a canopy to reach one more log. Creative mode has no
+     * tool/hardness cost and is deliberately left on the previous constant handling cost so that
+     * aggressive multi-target rounds remain cheap there.
+     */
+    private static final double DESTROY_DELAY_TICKS = 5.0;
+
     private MineCost() {}
 
     /**
@@ -74,14 +85,17 @@ public final class MineCost {
             // Walk-through blocks are not mined at all (neither in survival nor in creative).
             return 0;
         }
+        if (ticks >= COST_INF) {
+            return COST_INF;
+        }
         if (isCreative(context)) {
             // Creative removes any block it is allowed to remove as soon as the attack key is held.
             // Keep the same protection/unbreakable checks as survival, but do not charge tool speed
             // or hardness; only the per-block handling penalty distinguishes clearing one block
             // from clearing another.
-            return ticks >= COST_INF ? COST_INF : context.breakBlockAdditionalCost;
+            return context.breakBlockAdditionalCost;
         }
-        return ticks;
+        return ticks + DESTROY_DELAY_TICKS;
     }
 
     /** Convenience overload for clearing blocks that do not need to drop anything. */
@@ -98,21 +112,19 @@ public final class MineCost {
         }
         IPlayerContext ctx = context.baritone.getPlayerContext();
         Player player = ctx.player();
-        int slot;
-        if (Baritone.settings().autoTool.value) {
-            slot = context.toolSet.getBestSlot(
-                    state.getBlock(),
-                    Baritone.settings().preferSilkTouch.value,
-                    false
-            );
-        } else {
-            slot = player.getInventory().getSelectedSlot();
-        }
+        // The same ToolSet lookup answers what the miner and the pathfinder will actually hold:
+        // it accounts for autoTool, assumeExternalAutoTool, toolSelection, itemSaver and
+        // preferSilkTouch. Never infer harvestability from "some tool exists in the hotbar".
+        int slot = context.toolSet.getBestSlot(
+                state,
+                Baritone.settings().preferSilkTouch.value,
+                false
+        );
         ItemStack selected = player.getInventory().getItem(slot);
         return !selected.isEmpty() && selected.isCorrectToolForDrops(state);
     }
 
-    private static boolean isCreative(CalculationContext context) {
+    public static boolean isCreative(CalculationContext context) {
         return context.baritone.getPlayerContext().playerController().getGameType().isCreative();
     }
 

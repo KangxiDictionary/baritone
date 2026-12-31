@@ -248,7 +248,15 @@ public class MovementAscend extends Movement {
 
     @Override
     public boolean safeToCancel(MovementState state) {
-        // if we had to place, don't allow pause
-        return state.getStatus() != MovementStatus.RUNNING || ticksWithoutPlacement == 0;
+        if (state.getStatus() != MovementStatus.RUNNING) {
+            return true;
+        }
+        // While placing a block, or while airborne in the jump itself, pausing drops the player
+        // and leaves the movement half-done. Only the initial grounded position is safe.
+        if (ticksWithoutPlacement != 0) {
+            return false;
+        }
+        return ctx.player().onGround()
+                && (ctx.playerFeet().equals(src) || ctx.playerFeet().equals(dest));
     }
 }

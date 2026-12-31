@@ -93,4 +93,14 @@ public class MovementDownward extends Movement {
         MovementHelper.moveTowards(ctx, state, positionsToBreak[0]);
         return state;
     }
+
+    @Override
+    public boolean safeToCancel(MovementState state) {
+        if (state.getStatus() != MovementStatus.RUNNING) {
+            return true;
+        }
+        // Safe while still standing on the source block; once the player has stepped off, stopping
+        // the movement leaves them falling with no input to control the landing.
+        return ctx.playerFeet().equals(dest) || (ctx.playerFeet().equals(src) && ctx.player().onGround());
+    }
 }

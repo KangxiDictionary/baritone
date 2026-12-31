@@ -88,4 +88,30 @@ public class MineWalkHeuristicTest {
         );
         assertTrue("heuristic " + h + " must not exceed clamped ascend cost " + ascend, h <= ascend + 1.0e-9);
     }
+
+    @Test
+    public void flatDiagonalTargetsUseTheDiagonalLowerBound() {
+        double horizontal = MineWalk.horizontalStepCost(true);
+        double upward = MineWalk.minimumUpStepCost(DEFAULT_JUMP_PENALTY);
+        double h = MineWalk.heuristic(
+                new BlockPos(0, 0, 0),
+                List.of(new BlockPos(2, 0, 2)),
+                horizontal,
+                upward
+        );
+        assertEquals(2 * Math.sqrt(2) * horizontal, h, 1.0e-9);
+    }
+
+    @Test
+    public void upwardMovesAlsoCoverOneUnitOnEachHorizontalAxis() {
+        double horizontal = MineWalk.horizontalStepCost(true);
+        double upward = MineWalk.minimumUpStepCost(DEFAULT_JUMP_PENALTY);
+        double h = MineWalk.heuristic(
+                new BlockPos(0, 0, 0),
+                List.of(new BlockPos(2, 1, 1)),
+                horizontal,
+                upward
+        );
+        assertEquals(upward + horizontal, h, 1.0e-9);
+    }
 }

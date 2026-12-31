@@ -149,7 +149,7 @@ public class MovementPillar extends Movement {
         BlockState fromDown = BlockStateInterface.get(ctx, src);
         if (MovementHelper.isWater(fromDown) && MovementHelper.isWater(ctx, dest)) {
             // stay centered while swimming up a water column
-            state.setTarget(new MovementState.MovementTarget(RotationUtils.calcRotationFromVec3d(ctx.playerHead(), VecUtils.getBlockPosCenter(dest), ctx.playerRotations()), false));
+            state.setTarget(new MovementState.MovementTarget(RotationUtils.calcRotationFromVec3d(ctx.playerHead(), VecUtils.getBlockPosCenter(dest), ctx.playerRotations()), false, false));
             Vec3 destCenter = VecUtils.getBlockPosCenter(dest);
             if (Math.abs(ctx.player().position().x - destCenter.x) > 0.2 || Math.abs(ctx.player().position().z - destCenter.z) > 0.2) {
                 state.setInput(Input.MOVE_FORWARD, true);
@@ -242,5 +242,22 @@ public class MovementPillar extends Movement {
             return true;
         }
         return super.prepared(state);
+    }
+
+    @Override
+    public boolean safeToCancel(MovementState state) {
+        if (state.getStatus() != MovementStatus.RUNNING) {
+            return true;
+        }
+        // Mid-jump or mid-pillar the player is airborne, and pausing here either drops the
+        // player back down or leaves the placement block half-finished. Only the initial ground
+        // position and the completed landing are safe cancellation points.
+        if (!ctx.player().onGround()) {
+            return false;
+        }
+        if (ctx.playerFeet().equals(src)) {
+            return true;
+        }
+        return ctx.playerFeet().equals(dest) && MovementHelper.canWalkOn(ctx, src);
     }
 }

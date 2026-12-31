@@ -68,9 +68,11 @@ final class MineWalk {
     private static final int VERTICAL_MARGIN = 5;
     private static final int MAX_FALL = 3;
     private static final double MAX_COST = 1200.0;
-    private static final int MAX_EXPANSIONS = 15000;
+    private static final int MAX_EXPANSIONS = 30000;
     private static final int MAX_PLACES = 64;
+    private static final double SQRT_2 = Math.sqrt(2.0);
     private static final int[][] HORIZONTALS = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+    private static final int[][] DIAGONALS = {{1, 1}, {1, -1}, {-1, 1}, {-1, -1}};
 
     private MineWalk() {}
 
@@ -154,7 +156,20 @@ final class MineWalk {
                     }
                     tryMove(context, entry, pos, pos.getX() + dir[0], pos.getY() + dy, pos.getZ() + dir[1],
                             minX, maxX, minZ, maxZ, minY, maxY, remainingGoals, protectedTargets, availablePlaces,
-                            eyeHeight, best, queue);
+                            eyeHeight, false, best, queue);
+                }
+            }
+            // Diagonal movement matters underground and in forests: without it the local walk
+            // search reports "unreachable" for stands the real pathfinder reaches easily, which
+            // makes the miner dig through walls instead of walking around.
+            for (int[] dir : DIAGONALS) {
+                for (int dy = 1; dy >= -MAX_FALL; dy--) {
+                    if (dy < 0 && pos.getY() + dy < minY) {
+                        continue;
+                    }
+                    tryMove(context, entry, pos, pos.getX() + dir[0], pos.getY() + dy, pos.getZ() + dir[1],
+                            minX, maxX, minZ, maxZ, minY, maxY, remainingGoals, protectedTargets, availablePlaces,
+                            eyeHeight, true, best, queue);
                 }
             }
             // Pillar straight up: place a block in the feet cell and jump on it.
@@ -167,7 +182,7 @@ final class MineWalk {
     private static void tryMove(CalculationContext context, Entry entry, BlockPos from, int x, int y, int z,
                                 int minX, int maxX, int minZ, int maxZ, int minY, int maxY, Set<BlockPos> goals,
                                 Collection<BlockPos> protectedTargets, int availablePlaces, double eyeHeight,
-                                Map<Node, Double> best,
+                                boolean diagonal, Map<Node, Double> best,
                                 PriorityQueue<Entry> queue) {
         BlockPos dest = new BlockPos(x, y, z);
         if (x < minX || x > maxX || z < minZ || z > maxZ || y < minY || y > maxY) {
@@ -176,7 +191,8 @@ final class MineWalk {
         if (!context.bsi.worldContainsLoadedChunk(x, z)) {
             return;
         }
-        if (protectedTargets.contains(dest) || protectedTargets.contains(dest.above())) {
+        if (protectedTargets.contains(dest) || protectedTargets.contains(dest.above())
+                || protectedTargets.contains(dest.below())) {
             return;
         }
         double horizontal = horizontalStepCost(context.canSprint);
@@ -184,9 +200,30 @@ final class MineWalk {
         int places = entry.node.places;
         if (y == from.getY() + 1) {
             // MovementAscend charges one jump, not a walk plus a jump.
-            cost += ascendStepCost(context.jumpPenalty);
+            cost += diagonal
+                    ? horizontal * SQRT_2 + JUMP_ONE_BLOCK_COST + context.jumpPenalty
+                    : ascendStepCost(context.jumpPenalty);
         } else {
-            cost += horizontal;
+            cost += diagonal ? horizontal * SQRT_2 : horizontal;
+        }
+        if (diagonal) {
+            // A diagonal step passes between two corner columns. The real diagonal movement may
+            // break blocks in those corners, so charge/forbid them consistently instead of
+            // pretending a diagonal shortcut exists through a solid wall or a live target.
+            for (int yOffset = 0; yOffset <= 1; yOffset++) {
+                for (BlockPos corner : new BlockPos[]{
+                        new BlockPos(x, from.getY() + yOffset, from.getZ()),
+                        new BlockPos(from.getX(), from.getY() + yOffset, z)}) {
+                    if (protectedTargets.contains(corner)) {
+                        return;
+                    }
+                    double breakTicks = MineCost.breakTicks(context, corner);
+                    if (breakTicks >= COST_INF) {
+                        return;
+                    }
+                    cost += breakTicks;
+                }
+            }
         }
         if (y < from.getY()) {
             int fall = from.getY() - y;
@@ -196,11 +233,18 @@ final class MineWalk {
             cost += FALL_N_BLOCKS_COST[fall];
         }
         if (y < from.getY()) {
-            // The fall path must be clear between the destination and the source column.
+            // Blocks above the destination must already be clear to fall through. The destination
+            // itself may be a breakable block (digging down one step), which is charged below.
             for (int yy = y; yy < from.getY(); yy++) {
                 BlockPos cell = new BlockPos(x, yy, z);
                 if (protectedTargets.contains(cell)) {
                     return;
+                }
+                if (yy == y) {
+                    if (MineCost.breakTicks(context, cell) >= COST_INF) {
+                        return;
+                    }
+                    continue;
                 }
                 double breakTicks = MineCost.breakTicks(context, cell);
                 if (breakTicks > 1.0e-9) {
@@ -316,8 +360,17 @@ final class MineWalk {
             int dx = Math.abs(from.getX() - to.getX());
             int dz = Math.abs(from.getZ() - to.getZ());
             int up = Math.max(0, to.getY() - from.getY());
-            int horizontal = dx + dz;
-            double estimate = up * upwardCost + Math.max(0, horizontal - up) * horizontalCost;
+            // An upward move may cover both a horizontal x and z unit (diagonal ascend), so let
+            // the upward cost pay for up units on each axis first. The remaining horizontal
+            // distance is covered by diagonal moves where possible (sqrt(2) each) and cardinal
+            // moves for the rest. This is a lower bound for the expanded action graph.
+            int remainingX = Math.max(0, dx - up);
+            int remainingZ = Math.max(0, dz - up);
+            int diagonal = Math.min(remainingX, remainingZ);
+            int straight = Math.abs(remainingX - remainingZ);
+            double estimate = up * upwardCost
+                    + diagonal * horizontalCost * SQRT_2
+                    + straight * horizontalCost;
             best = Math.min(best, estimate);
         }
         return best;

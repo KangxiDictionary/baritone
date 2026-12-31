@@ -679,7 +679,7 @@ public interface MovementHelper extends ActionCosts, Helper {
      */
     static void switchToBestToolFor(IPlayerContext ctx, BlockState b, ToolSet ts, boolean preferSilkTouch) {
         if (Baritone.settings().autoTool.value && !Baritone.settings().assumeExternalAutoTool.value) {
-            ctx.player().getInventory().setSelectedSlot(ts.getBestSlot(b.getBlock(), preferSilkTouch));
+            ctx.player().getInventory().setSelectedSlot(ts.getBestSlot(b, preferSilkTouch, false));
         }
     }
 
@@ -688,6 +688,7 @@ public interface MovementHelper extends ActionCosts, Helper {
                 RotationUtils.calcRotationFromVec3d(ctx.playerHead(),
                         VecUtils.getBlockPosCenter(pos),
                         ctx.playerRotations()).withPitch(ctx.playerRotations().getPitch()),
+                false,
                 false
         )).setInput(Input.MOVE_FORWARD, true);
     }
@@ -725,7 +726,7 @@ public interface MovementHelper extends ActionCosts, Helper {
         state.setTarget(new MovementTarget(new Rotation(
                 ctx.playerRotations().getYaw() - newYaw,
                 ctx.playerRotations().getPitch()
-        ), true));
+        ), true, false));
         moveTowardsWithoutRotation(ctx, state, idealYaw);
     }
 

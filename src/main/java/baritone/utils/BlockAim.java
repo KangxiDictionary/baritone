@@ -28,6 +28,7 @@ import baritone.utils.accessor.IPlayerControllerMP;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.BlockGetter;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
@@ -135,18 +136,179 @@ public final class BlockAim {
                 continue;
             }
             Vec3 center = new Vec3(block.getX() + 0.5, block.getY() + 0.5, block.getZ() + 0.5);
-            Rotation rotation = RotationUtils.calcRotationFromVec3d(view.eye(), center, view.rotation());
-            List<BlockPos> chain = new ArrayList<>();
-            List<BlockPos> hits = new ArrayList<>();
-            traceThrough(view.eye(), view.world(), rotation, reach, targetSet, canBreak, chain, hits);
-            if (!hits.isEmpty()) {
-                // Blocks behind the last target are irrelevant. Keeping them would make a ray
-                // look more expensive (or even blocked) for no reason.
-                int lastHit = chain.lastIndexOf(hits.get(hits.size() - 1));
-                rays.add(new Ray(rotation, List.copyOf(chain.subList(0, lastHit + 1)), List.copyOf(hits)));
+            Ray ray = traceTarget(view, block, center, reach, targetSet, canBreak);
+            if (ray != null) rays.add(ray);
+        }
+        return rays;
+    }
+
+    /**
+     * Like {@link #raysThrough}, but for each target it also samples the visible faces of the
+     * target block and keeps the local minimum-clearance angles. A target is a volume, not a point:
+     * the ray to its centre may pass through leaves/dirt/support that a ray to the near face
+     * misses completely. Planning and the live miner both use this, so the chosen angle, the
+     * predicted chain and the eventual click stay the same.
+     */
+    public static List<Ray> raysThroughSampled(View view, Collection<BlockPos> blocks, double reach, Predicate<BlockPos> canBreak) {
+        Set<BlockPos> targetSet = new LinkedHashSet<>(blocks);
+        List<Ray> rays = new ArrayList<>(targetSet.size());
+        Set<String> seenChains = new java.util.HashSet<>();
+        for (BlockPos block : targetSet) {
+            if (eyeToBlockDistanceSq(view.eye(), block) > reach * reach) {
+                continue;
+            }
+            AABB bounds = shapeBounds(view.world(), block);
+            Vec3 center = new Vec3(block.getX() + (bounds.minX + bounds.maxX) * 0.5,
+                    block.getY() + (bounds.minY + bounds.maxY) * 0.5,
+                    block.getZ() + (bounds.minZ + bounds.maxZ) * 0.5);
+            Ray centerRay = traceTarget(view, block, center, reach, targetSet, canBreak);
+            boolean needsSamples = centerRay == null
+                    || !centerRay.targets().contains(block)
+                    || centerRay.chain().stream().anyMatch(pos -> !targetSet.contains(pos));
+            if (centerRay != null) {
+                addSampledRay(rays, seenChains, centerRay);
+            }
+            if (!needsSamples) {
+                continue;
+            }
+            // One best local angle per target is enough: chooseRay still sees the centre ray and
+            // the other targets' best angles, while the planner avoids an explosion of rays.
+            Ray bestSample = null;
+            int bestClear = Integer.MAX_VALUE;
+            double bestTurn = Double.POSITIVE_INFINITY;
+            int bestTargets = -1;
+            for (Vec3 point : faceAimPoints(bounds, view.eye(), block)) {
+                Ray ray = traceTarget(view, block, point, reach, targetSet, canBreak);
+                if (ray == null || !ray.targets().contains(block)) {
+                    continue;
+                }
+                int clear = 0;
+                for (BlockPos pos : ray.chain()) {
+                    if (!targetSet.contains(pos)) {
+                        clear++;
+                    }
+                }
+                double turn = turnTicks(view.rotation(), ray.rotation());
+                int hits = ray.targets().size();
+                if (clear < bestClear
+                        || (clear == bestClear && turn < bestTurn - 1.0e-9)
+                        || (clear == bestClear && Math.abs(turn - bestTurn) <= 1.0e-9 && hits > bestTargets)) {
+                    bestSample = ray;
+                    bestClear = clear;
+                    bestTurn = turn;
+                    bestTargets = hits;
+                }
+                if (bestClear == 0) {
+                    // Cannot do better on clearance; a different zero-clear face is at most a
+                    // tiny turn improvement and not worth tracing the remaining corners.
+                    break;
+                }
+            }
+            if (bestSample != null) {
+                addSampledRay(rays, seenChains, bestSample);
             }
         }
         return rays;
+    }
+
+    private static void addSampledRay(List<Ray> rays, Set<String> seenChains, Ray ray) {
+        // Different face points often yield the same chain. Keeping one representative per
+        // chain/rotation avoids multiplying the planner's work; a different angle for the same
+        // chain is still kept so chooseRay can pick the cheaper turn.
+        String key = ray.chain() + "|" + ray.targets() + "|" + ray.rotation();
+        if (seenChains.add(key)) {
+            rays.add(ray);
+        }
+    }
+
+    private static Ray traceTarget(View view, BlockPos target, Vec3 point, double reach,
+                                   Set<BlockPos> targetSet, Predicate<BlockPos> canBreak) {
+        Rotation rotation = RotationUtils.calcRotationFromVec3d(view.eye(), point, view.rotation());
+        List<BlockPos> chain = new ArrayList<>();
+        List<BlockPos> hits = new ArrayList<>();
+        traceThrough(view.eye(), view.world(), rotation, reach, targetSet, canBreak, chain, hits);
+        if (hits.isEmpty()) {
+            return null;
+        }
+        // Blocks behind the last target are irrelevant. Keeping them would make a ray look more
+        // expensive (or even blocked) for no reason.
+        int lastHit = chain.lastIndexOf(hits.get(hits.size() - 1));
+        return new Ray(rotation, List.copyOf(chain.subList(0, lastHit + 1)), List.copyOf(hits));
+    }
+
+    private static AABB shapeBounds(BlockGetter world, BlockPos pos) {
+        VoxelShape shape = world.getBlockState(pos).getShape(world, pos);
+        return shape.isEmpty() ? new AABB(0, 0, 0, 1, 1, 1) : shape.bounds();
+    }
+
+    /**
+     * Aim points on the faces of the target that are actually visible from the eye, plus the
+     * centre. Corners are inset slightly so the ray hits the target's shape instead of grazing a
+     * neighbouring block's boundary. For a full cube this is at most 3 faces (1–2 in most mining
+     * positions), keeping the local angle search bounded.
+     */
+    private static List<Vec3> faceAimPoints(AABB bounds, Vec3 eye, BlockPos block) {
+        List<Vec3> points = new ArrayList<>();
+        double x0 = bounds.minX, x1 = bounds.maxX;
+        double y0 = bounds.minY, y1 = bounds.maxY;
+        double z0 = bounds.minZ, z1 = bounds.maxZ;
+        double cx = (x0 + x1) * 0.5;
+        double cy = (y0 + y1) * 0.5;
+        double cz = (z0 + z1) * 0.5;
+        double ix = Math.min(0.05, Math.max(0.001, (x1 - x0) * 0.1));
+        double iy = Math.min(0.05, Math.max(0.001, (y1 - y0) * 0.1));
+        double iz = Math.min(0.05, Math.max(0.001, (z1 - z0) * 0.1));
+        double ex = eye.x - block.getX();
+        double ey = eye.y - block.getY();
+        double ez = eye.z - block.getZ();
+        List<Vec3> facePoints = new ArrayList<>();
+        // Each entry: face point, then four inset corners on that face.
+        if (ex < x0) {
+            facePoints.add(new Vec3(x0, cy, cz));
+            facePoints.add(new Vec3(x0, y0 + iy, z0 + iz));
+            facePoints.add(new Vec3(x0, y0 + iy, z1 - iz));
+            facePoints.add(new Vec3(x0, y1 - iy, z0 + iz));
+            facePoints.add(new Vec3(x0, y1 - iy, z1 - iz));
+        }
+        if (ex > x1) {
+            facePoints.add(new Vec3(x1, cy, cz));
+            facePoints.add(new Vec3(x1, y0 + iy, z0 + iz));
+            facePoints.add(new Vec3(x1, y0 + iy, z1 - iz));
+            facePoints.add(new Vec3(x1, y1 - iy, z0 + iz));
+            facePoints.add(new Vec3(x1, y1 - iy, z1 - iz));
+        }
+        if (ey < y0) {
+            facePoints.add(new Vec3(cx, y0, cz));
+            facePoints.add(new Vec3(x0 + ix, y0, z0 + iz));
+            facePoints.add(new Vec3(x0 + ix, y0, z1 - iz));
+            facePoints.add(new Vec3(x1 - ix, y0, z0 + iz));
+            facePoints.add(new Vec3(x1 - ix, y0, z1 - iz));
+        }
+        if (ey > y1) {
+            facePoints.add(new Vec3(cx, y1, cz));
+            facePoints.add(new Vec3(x0 + ix, y1, z0 + iz));
+            facePoints.add(new Vec3(x0 + ix, y1, z1 - iz));
+            facePoints.add(new Vec3(x1 - ix, y1, z0 + iz));
+            facePoints.add(new Vec3(x1 - ix, y1, z1 - iz));
+        }
+        if (ez < z0) {
+            facePoints.add(new Vec3(cx, cy, z0));
+            facePoints.add(new Vec3(x0 + ix, y0 + iy, z0));
+            facePoints.add(new Vec3(x0 + ix, y1 - iy, z0));
+            facePoints.add(new Vec3(x1 - ix, y0 + iy, z0));
+            facePoints.add(new Vec3(x1 - ix, y1 - iy, z0));
+        }
+        if (ez > z1) {
+            facePoints.add(new Vec3(cx, cy, z1));
+            facePoints.add(new Vec3(x0 + ix, y0 + iy, z1));
+            facePoints.add(new Vec3(x0 + ix, y1 - iy, z1));
+            facePoints.add(new Vec3(x1 - ix, y0 + iy, z1));
+            facePoints.add(new Vec3(x1 - ix, y1 - iy, z1));
+        }
+        for (Vec3 p : facePoints) {
+            points.add(new Vec3(block.getX() + p.x, block.getY() + p.y, block.getZ() + p.z));
+        }
+        return points;
     }
 
     /**

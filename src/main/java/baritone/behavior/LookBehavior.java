@@ -70,7 +70,12 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
 
     @Override
     public void updateTarget(Rotation rotation, boolean blockInteract) {
-        this.target = new Target(rotation, Target.Mode.resolve(ctx, blockInteract));
+        updateTarget(rotation, blockInteract, true);
+    }
+
+    @Override
+    public void updateTarget(Rotation rotation, boolean blockInteract, boolean smooth) {
+        this.target = new Target(rotation, Target.Mode.resolve(ctx, blockInteract), smooth);
     }
 
     @Override
@@ -212,9 +217,10 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
     }
 
     private boolean shouldSmooth() {
+        // Elytra flight always uses its own setting; walking/steering targets explicitly opt out.
         return ctx.player().isFallFlying()
                 ? Baritone.settings().elytraSmoothLook.value
-                : Baritone.settings().smoothLook.value;
+                : Baritone.settings().smoothLook.value && (this.target == null || this.target.smooth);
     }
 
     private void rememberTarget(Rotation rotation) {
@@ -376,10 +382,12 @@ public final class LookBehavior extends Behavior implements ILookBehavior {
 
         public final Rotation rotation;
         public final Mode mode;
+        public final boolean smooth;
 
-        public Target(Rotation rotation, Mode mode) {
+        public Target(Rotation rotation, Mode mode, boolean smooth) {
             this.rotation = rotation;
             this.mode = mode;
+            this.smooth = smooth;
         }
 
         enum Mode {

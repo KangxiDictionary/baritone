@@ -58,9 +58,9 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
     private int ticksElapsedSoFar;
     private BetterBlockPos startPosition;
 
-    private boolean safeToCancel;
+    private boolean safeToCancel = true;
     private boolean pauseRequestedLastTick;
-    private boolean unpausedLastTick;
+    private boolean unpausedLastTick = true;
     private boolean pausedThisTick;
     private boolean cancelRequested;
     private boolean calcFailedLastTick;
@@ -103,6 +103,9 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
         }
 
         expectedSegmentStart = pathStart();
+        // requestPause() is called by PathingControlManager.preTick() for this tick. Clearing it
+        // here prevents a deferred/unused request from a previous tick from pausing a new path.
+        pauseRequestedLastTick = false;
         baritone.getPathingControlManager().preTick();
         tickPath();
         ticksElapsedSoFar++;
@@ -118,7 +121,11 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
 
     private void tickPath() {
         pausedThisTick = false;
-        if (pauseRequestedLastTick && safeToCancel) {
+        // Decide with the movement that is about to run, not the boolean left over from the
+        // previous tick. The old value can say "safe" while the next movement is already in the
+        // air (pillar/fall/descend) or "unsafe" after the movement has safely finished.
+        if (pauseRequestedLastTick && current != null
+                && (!unpausedLastTick || current.safeToCancelNow())) {
             pauseRequestedLastTick = false;
             if (unpausedLastTick) {
                 baritone.getInputOverrideHandler().clearAllKeys();
@@ -132,6 +139,7 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
         if (cancelRequested) {
             cancelRequested = false;
             baritone.getInputOverrideHandler().clearAllKeys();
+            baritone.getInputOverrideHandler().getBlockBreakHelper().stopBreakingBlock();
         }
         synchronized (pathPlanLock) {
             synchronized (pathCalcLock) {
@@ -150,6 +158,7 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
                 }
             }
             if (current == null) {
+                pauseRequestedLastTick = false;
                 return;
             }
             safeToCancel = current.onTick();
@@ -324,7 +333,9 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
         if (current == null) {
             return !baritone.getElytraProcess().isActive() || baritone.getElytraProcess().isSafeToCancel();
         }
-        return safeToCancel;
+        // Processes tick before tickPath; answer with the movement that will run this tick instead
+        // of the stale end-of-last-tick flag.
+        return current.safeToCancelNow();
     }
 
     public void requestPause() {
@@ -377,6 +388,10 @@ public final class PathingBehavior extends Behavior implements IPathingBehavior,
                 baritone.getInputOverrideHandler().clearAllKeys();
                 baritone.getInputOverrideHandler().getBlockBreakHelper().stopBreakingBlock();
             }
+            pauseRequestedLastTick = false;
+            unpausedLastTick = true;
+            pausedThisTick = false;
+            safeToCancel = true;
         }
     }
 

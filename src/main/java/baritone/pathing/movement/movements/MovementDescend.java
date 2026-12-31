@@ -251,6 +251,7 @@ public class MovementDescend extends Movement {
                     RotationUtils.calcRotationFromVec3d(ctx.playerHead(),
                             new Vec3(destX, dest.getY(), destZ),
                             ctx.playerRotations()).withPitch(ctx.playerRotations().getPitch()),
+                    false,
                     false
             )).setInput(Input.MOVE_FORWARD, true);
             return state;
@@ -296,5 +297,18 @@ public class MovementDescend extends Movement {
     public boolean skipToAscend() {
         BlockPos into = dest.subtract(src.below()).offset(dest);
         return !MovementHelper.canWalkThrough(ctx, new BetterBlockPos(into)) && MovementHelper.canWalkThrough(ctx, new BetterBlockPos(into).above()) && MovementHelper.canWalkThrough(ctx, new BetterBlockPos(into).above(2));
+    }
+
+    @Override
+    public boolean safeToCancel(MovementState state) {
+        if (state.getStatus() != MovementStatus.RUNNING) {
+            return true;
+        }
+        if (ctx.playerFeet().equals(dest)) {
+            return true;
+        }
+        // Only the start of the descent is a safe point. Once walking/falling, pausing drops the
+        // player without the movement's own steering and landing control.
+        return ctx.playerFeet().equals(src) && ctx.player().onGround();
     }
 }

@@ -72,13 +72,26 @@ public class MovementState {
          */
         private boolean forceRotations;
 
+        /**
+         * Whether this target should go through smooth look averaging. Walking/steering targets
+         * must not: they set the next input direction from the current player rotation, so a
+         * delayed (averaged) rotation feeds back into the next tick and makes the walk oscillate.
+         * Block interaction targets keep smoothing so the camera, preview ray and click agree.
+         */
+        private boolean smooth;
+
         public MovementTarget() {
-            this(null, false);
+            this(null, false, true);
         }
 
         public MovementTarget(Rotation rotation, boolean forceRotations) {
+            this(rotation, forceRotations, true);
+        }
+
+        public MovementTarget(Rotation rotation, boolean forceRotations, boolean smooth) {
             this.rotation = rotation;
             this.forceRotations = forceRotations;
+            this.smooth = smooth;
         }
 
         public final Optional<Rotation> getRotation() {
@@ -87,6 +100,10 @@ public class MovementState {
 
         public boolean hasToForceRotations() {
             return this.forceRotations;
+        }
+
+        public boolean shouldSmooth() {
+            return this.smooth;
         }
     }
 }

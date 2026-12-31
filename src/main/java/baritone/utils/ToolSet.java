@@ -60,12 +60,12 @@ public class ToolSet {
      * A cache mapping a {@link Block} to how long it will take to break
      * with this toolset, given the optimum tool is used.
      */
-    private final Object2DoubleOpenHashMap<Block> breakStrengthCache;
+    private final Object2DoubleOpenHashMap<BlockState> breakStrengthCache;
 
     /**
      * My buddy leijurv owned me so we have this to not create a new lambda instance.
      */
-    private final ToDoubleFunction<Block> backendCalculation;
+    private final ToDoubleFunction<BlockState> backendCalculation;
 
     private final LocalPlayer player;
 
@@ -103,7 +103,7 @@ public class ToolSet {
      * @return the speed of how fast we'll mine it. 1/(time in ticks)
      */
     public double getStrVsBlock(BlockState state) {
-        return breakStrengthCache.computeIfAbsent(state.getBlock(), backendCalculation);
+        return breakStrengthCache.computeIfAbsent(state, backendCalculation);
     }
 
     /**
@@ -176,7 +176,7 @@ public class ToolSet {
      */
 
     public int getBestSlot(Block b, boolean preferSilkTouch) {
-        return getBestSlot(b, preferSilkTouch, false);
+        return getBestSlot(b.defaultBlockState(), preferSilkTouch, false);
     }
 
     record Candidate(
@@ -190,16 +190,25 @@ public class ToolSet {
     ) {}
 
     public int getBestSlot(Block b, boolean preferSilkTouch, boolean pathingCalculation) {
+        return getBestSlot(b.defaultBlockState(), preferSilkTouch, pathingCalculation);
+    }
 
-        /*
-        If we actually want know what efficiency our held item has instead of the best one
-        possible, this lets us make pathing depend on the actual tool to be used (if auto tool is disabled)
-        */
-        if (!Baritone.settings().autoTool.value && pathingCalculation) {
+    /**
+     * Whether the game will actually switch to the selected tool. Ray mining and the pathfinder both
+     * go through {@link baritone.pathing.movement.MovementHelper#switchToBestToolFor}, which does
+     * nothing when autoTool is off or an external mod is assumed to own tool selection. Cost
+     * estimation must use the same rule, otherwise a tool that is never selected is credited with
+     * its mining speed.
+     */
+    private static boolean autoSwitchEnabled() {
+        return Baritone.settings().autoTool.value && !Baritone.settings().assumeExternalAutoTool.value;
+    }
+
+    public int getBestSlot(BlockState blockState, boolean preferSilkTouch, boolean pathingCalculation) {
+        if (!autoSwitchEnabled()) {
             return player.getInventory().getSelectedSlot();
         }
 
-        BlockState blockState = b.defaultBlockState();
         List<Candidate> candidates = new ArrayList<>();
         for (int i = 0; i < 9; i++) {
             ItemStack itemStack = player.getInventory().getItem(i);
@@ -319,13 +328,15 @@ public class ToolSet {
      * @param b the blockstate to be mined
      * @return A double containing the destruction ticks with the best tool
      */
-    private double getBestDestructionTime(Block b) {
-        ItemStack stack = player.getInventory().getItem(getBestSlot(b, false, true));
-        return calculateSpeedVsBlock(stack, b.defaultBlockState()) * avoidanceMultiplier(b);
+    private double getBestDestructionTime(BlockState state) {
+        ItemStack stack = player.getInventory().getItem(
+                getBestSlot(state, Baritone.settings().preferSilkTouch.value, true)
+        );
+        return calculateSpeedVsBlock(stack, state) * avoidanceMultiplier(state);
     }
 
-    private double avoidanceMultiplier(Block b) {
-        return Baritone.settings().blocksToAvoidBreaking.value.contains(b) ? Baritone.settings().avoidBreakingMultiplier.value : 1;
+    private double avoidanceMultiplier(BlockState state) {
+        return Baritone.settings().blocksToAvoidBreaking.value.contains(state.getBlock()) ? Baritone.settings().avoidBreakingMultiplier.value : 1;
     }
 
     /**

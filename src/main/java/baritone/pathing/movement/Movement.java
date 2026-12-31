@@ -174,7 +174,8 @@ public abstract class Movement implements IMovement, MovementHelper {
         currentState.getTarget().getRotation().ifPresent(rotation ->
                 baritone.getLookBehavior().updateTarget(
                         rotation,
-                        currentState.getTarget().hasToForceRotations()));
+                        currentState.getTarget().hasToForceRotations(),
+                        currentState.getTarget().shouldSmooth()));
         baritone.getInputOverrideHandler().clearAllKeys();
         currentState.getInputStates().forEach((input, forced) -> {
             baritone.getInputOverrideHandler().setInputForceState(input, forced);
@@ -296,7 +297,7 @@ public abstract class Movement implements IMovement, MovementHelper {
         }
         final float swimPitch = pitch;
         currentState.getTarget().getRotation().ifPresent(rotation ->
-                currentState.setTarget(new MovementState.MovementTarget(rotation.withPitch(swimPitch), false))
+                currentState.setTarget(new MovementState.MovementTarget(rotation.withPitch(swimPitch), false, false))
         );
         currentState.setInput(Input.JUMP, true);
     }
@@ -341,7 +342,7 @@ public abstract class Movement implements IMovement, MovementHelper {
         if (dist < speed * WATER_COAST_TICKS) {
             float yaw = RotationUtils.calcRotationFromVec3d(ctx.playerHead(), VecUtils.getBlockPosCenter(next), ctx.playerRotations()).getYaw();
             currentState.getTarget().getRotation().ifPresent(rotation ->
-                    currentState.setTarget(new MovementState.MovementTarget(new Rotation(yaw, rotation.getPitch()), false))
+                    currentState.setTarget(new MovementState.MovementTarget(new Rotation(yaw, rotation.getPitch()), false, false))
             );
         }
     }

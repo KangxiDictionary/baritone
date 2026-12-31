@@ -40,6 +40,20 @@ public interface ILookBehavior extends IBehavior {
     void updateTarget(Rotation rotation, boolean blockInteract);
 
     /**
+     * Same as {@link #updateTarget(Rotation, boolean)}, but lets the caller opt out of smooth look
+     * averaging. Walking/steering uses this: movement input is derived from the current rotation
+     * every tick, so feeding it a delayed (averaged) camera angle makes straight walks oscillate.
+     * Block interaction keeps the default behaviour (smoothing enabled).
+     *
+     * @param rotation      The target rotations
+     * @param blockInteract Whether the target rotations are needed for a block interaction
+     * @param smooth        Whether smooth look averaging may be applied
+     */
+    default void updateTarget(Rotation rotation, boolean blockInteract, boolean smooth) {
+        updateTarget(rotation, blockInteract);
+    }
+
+    /**
      * The aim processor instance for this {@link ILookBehavior}, which is responsible for applying additional,
      * deterministic transformations to the target rotation set by {@link #updateTarget}.
      *
